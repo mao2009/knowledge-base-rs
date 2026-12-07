@@ -1,0 +1,7 @@
+qa_id: QA-001
+evidence_cited:
+  - SPEC-SHP-001
+  - RULE-SHP-002
+  - RULE-SHP-003
+claims_confirmed: true
+note: sample regression record

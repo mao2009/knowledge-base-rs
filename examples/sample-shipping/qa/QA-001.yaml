@@ -1,0 +1,10 @@
+id: QA-001
+question: 出荷を確定できる条件は何か
+required_evidence:
+  - SPEC-SHP-001
+  - RULE-SHP-002
+required_concepts:
+  - 積込完了
+  - 権限
+  - 未確定レコード
+allow_speculation: false

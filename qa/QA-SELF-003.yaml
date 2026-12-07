@@ -1,0 +1,9 @@
+id: QA-SELF-003
+question: どこまでが確定仕様で、どこからが未確定か
+required_evidence:
+  - SPEC-QA-001
+  - UNCERTAIN-SEM-001
+required_concepts:
+  - 確定的検証
+  - 意味的検証
+allow_speculation: true
