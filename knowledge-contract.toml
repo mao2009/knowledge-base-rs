@@ -1,0 +1,58 @@
+# knowledge-contract.toml is the Single Source of Truth for validation.
+schema_version = 1
+
+[project]
+name = "knowledge-base-rs (self)"
+
+[kinds.purpose]
+description = "System purpose"
+required_fields = ["summary"]
+explain_fields = ["rationale"]
+
+[kinds.spec]
+description = "Functional specification"
+required_fields = ["summary"]
+explain_fields = ["rationale", "conditions", "non_conditions", "failure_behavior"]
+require_evidence = true
+require_tests = true
+
+[kinds.rule]
+description = "Enforced principle"
+required_fields = ["summary"]
+explain_fields = ["rationale"]
+
+[kinds.domain]
+description = "Domain knowledge"
+required_fields = ["summary"]
+
+[kinds.term]
+description = "Glossary term"
+required_fields = ["term", "summary"]
+
+[kinds.decision]
+description = "Design decision and its reason"
+required_fields = ["summary", "rationale"]
+
+[kinds.constraint]
+description = "Constraint or non-goal"
+required_fields = ["summary"]
+
+[kinds.uncertain]
+description = "Undetermined matter"
+required_fields = ["summary"]
+explain_fields = ["open_questions"]
+
+[kinds.impl]
+description = "Implementation pointer"
+required_fields = ["summary"]
+
+[kinds.test]
+description = "Test pointer"
+required_fields = ["summary"]
+
+[kinds.change]
+description = "Specification change history"
+required_fields = ["summary"]
+
+[validation]
+deny_warnings = false

@@ -1,0 +1,18 @@
+[package]
+name = "knowledge-base"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "AI spec-explainability enforcement tool: knowledge integrity, evidence and QA contracts"
+
+[[bin]]
+name = "knowledge-base"
+path = "src/main.rs"
+
+[dependencies]
+kb-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+thiserror.workspace = true

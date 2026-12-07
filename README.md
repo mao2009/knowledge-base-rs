@@ -1,0 +1,101 @@
+# knowledge-base-rs
+
+Rust 製の、AI 駆動開発における知識管理・仕様説明可能性検証ツール。
+
+単なるドキュメント管理・全文検索・RAG ではない。
+**Explainability as Code** と **Knowledge as Contract** を基本理念とし、
+AI エージェントが仕様・業務ルール・設計判断を検証可能な根拠に基づいて
+説明できる状態を CI で強制する。
+
+関連プロジェクトの責務分担:
+
+- `architecture-analyzer-rs`: アーキテクチャの強制
+- `documentation-analyzer-rs`: 文書構造・記述規則の強制
+- **knowledge-base-rs（本リポジトリ）**: 知識の整合性・根拠・仕様説明可能性の強制
+
+既存ツールへの必須依存はなく、独立に利用できる。
+
+## 設計思想（関連プロジェクトから継承）
+
+- Contract as Single Source of Truth（`knowledge-contract.toml`）
+- Fail Closed（未知は黙認せず失敗）
+- 明示的な診断 ID（KB001–KB014）
+- 機械可読な検証結果（JSON / SARIF / Markdown）
+- CI による品質強制
+- 決定論的な検証（LLM なしで CI 完結）
+- 設定によるルール拡張
+- 過剰設計の抑制
+
+## クイックスタート
+
+```sh
+cargo build --workspace --release
+./target/release/knowledge-base --kb examples/sample-shipping validate
+```
+
+新規に知識ベースを作る:
+
+```sh
+knowledge-base init --path ./my-kb
+knowledge-base --kb ./my-kb validate
+```
+
+## CLI
+
+```sh
+knowledge-base init --path ./my-kb      # 雛形生成
+knowledge-base --kb . validate          # 完全検証（終了コード: 0=合格 1=違反 2=実行異常）
+knowledge-base --kb . validate-contract # 契約自体の検査
+knowledge-base --kb . coverage          # カバレッジ集計
+knowledge-base --kb . list [--kind spec]# エントリ一覧
+knowledge-base --kb . explain SPEC-001  # 構造化された説明（LLM生成なし）
+knowledge-base --kb . evidence SPEC-001 # 根拠の推移的閉包
+knowledge-base --kb . impact SPEC-001   # 変更影響範囲（推移的被参照）
+knowledge-base --kb . verify-answers    # QA回帰検査（KB009/KB013のみ）
+```
+
+出力形式: `--format text|json|sarif|markdown`（`--strict` で warning も失敗扱い、`verify-answers` にも `--strict` あり）。
+SARIF は `validate` / `verify-answers` 向けの正式形式であり、
+他コマンドの `--format sarif` はデータ運搬用のラッパー（`results` は空、`properties.data` に JSON）を返す。
+
+`explain` は検証済み知識を固定構造で返すのみで、自然言語生成はしない。
+欠落は `UNKNOWN` / `INSUFFICIENT_EVIDENCE` として返す。
+
+## 知識ベースの構成
+
+```text
+<root>/
+  knowledge-contract.toml  # 検証設定のSSOT（ADR-0001）
+  knowledge/*.md           # 知識エントリ（Markdown + YAML front-matter）
+  qa/*.yaml                # QA契約（質問と必須根拠）
+  answers/*.yaml           # 記録された回答（回帰対象）
+```
+
+エントリ関係: `requires / implements / verifies / explains / supersedes /
+contradicts / relates_to / derived_from`。
+
+## 診断規則
+
+KB001–KB014。詳細は [`docs/rules.md`](docs/rules.md)。
+意味的判定が必要な規則は確定的コアのみ実装する（ADR-0004）。
+限界は [`docs/limitations.md`](docs/limitations.md) に明記。
+
+## 自己検証（self-check）
+
+本リポジトリ直下の `knowledge/` `qa/` `answers/` は本ツール自身の知識ベースであり、
+CI で自身を検証する（ドッグフーディング）。
+
+## 開発
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+cargo build --workspace --release
+```
+
+AI エージェント連携の導入手順は [`AGENTS.md`](AGENTS.md) を参照。
+
+## ライセンス
+
+MIT（[`LICENSE`](LICENSE)）。

@@ -1,0 +1,6 @@
+qa_id: QA-SELF-003
+evidence_cited:
+  - SPEC-QA-001
+  - UNCERTAIN-SEM-001
+claims_confirmed: false
+note: UNCERTAIN-SEM-001 cites an open matter, so this answer must not claim certainty

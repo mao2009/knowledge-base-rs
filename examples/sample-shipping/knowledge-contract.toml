@@ -1,0 +1,30 @@
+# 出荷確定の知識ベース（サンプル）
+schema_version = 1
+
+[project]
+name = "sample-shipping"
+
+[kinds.spec]
+description = "機能仕様"
+required_fields = ["summary"]
+explain_fields = ["rationale", "conditions", "non_conditions", "failure_behavior"]
+require_evidence = true
+require_tests = true
+
+[kinds.rule]
+description = "業務ルール"
+required_fields = ["summary"]
+explain_fields = ["rationale"]
+require_evidence = true
+
+[kinds.term]
+description = "業務用語"
+required_fields = ["term", "summary"]
+
+[kinds.uncertain]
+description = "未確定事項"
+required_fields = ["summary"]
+explain_fields = ["open_questions"]
+
+[validation]
+deny_warnings = false
