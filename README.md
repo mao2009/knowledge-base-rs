@@ -54,7 +54,9 @@ knowledge-base --kb . impact SPEC-001   # 変更影響範囲（推移的被参�
 knowledge-base --kb . verify-answers    # QA回帰検査（KB009/KB013のみ）
 ```
 
-出力形式: `--format text|json|sarif|markdown`（`--strict` で warning も失敗扱い）。
+出力形式: `--format text|json|sarif|markdown`（`--strict` で warning も失敗扱い、`verify-answers` にも `--strict` あり）。
+SARIF は `validate` / `verify-answers` 向けの正式形式であり、
+他コマンドの `--format sarif` はデータ運搬用のラッパー（`results` は空、`properties.data` に JSON）を返す。
 
 `explain` は検証済み知識を固定構造で返すのみで、自然言語生成はしない。
 欠落は `UNKNOWN` / `INSUFFICIENT_EVIDENCE` として返す。

@@ -25,6 +25,8 @@ pub enum LoadError {
         #[source]
         source: std::io::Error,
     },
+    #[error("directory walk failed at {path} (fail closed: unreadable files are reported, never skipped)")]
+    Walk { path: String },
     #[error("entry {path}: {source}")]
     Entry {
         path: String,
@@ -87,12 +89,22 @@ fn load_entries(dir: &Path, errors: &mut Vec<LoadError>) -> Result<Vec<Knowledge
     if !dir.exists() {
         return Ok(out);
     }
-    let mut files: Vec<_> = WalkDir::new(dir)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-        .filter(|e| e.path().extension().is_some_and(|x| x == "md"))
-        .collect();
+    let mut files = Vec::new();
+    for entry in WalkDir::new(dir) {
+        match entry {
+            Ok(e) => {
+                if e.file_type().is_file() && e.path().extension().is_some_and(|x| x == "md") {
+                    files.push(e);
+                }
+            }
+            Err(e) => errors.push(LoadError::Walk {
+                path: e
+                    .path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| dir.display().to_string()),
+            }),
+        }
+    }
     files.sort_by_key(|e| e.path().to_path_buf());
     for f in files {
         let path = f.path();
@@ -116,12 +128,22 @@ where
     if !dir.exists() {
         return Ok(out);
     }
-    let mut files: Vec<_> = WalkDir::new(dir)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-        .filter(|e| e.path().extension().is_some_and(|x| x == ext))
-        .collect();
+    let mut files = Vec::new();
+    for entry in WalkDir::new(dir) {
+        match entry {
+            Ok(e) => {
+                if e.file_type().is_file() && e.path().extension().is_some_and(|x| x == ext) {
+                    files.push(e);
+                }
+            }
+            Err(e) => errors.push(LoadError::Walk {
+                path: e
+                    .path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| dir.display().to_string()),
+            }),
+        }
+    }
     files.sort_by_key(|e| e.path().to_path_buf());
     for f in files {
         let path = f.path();

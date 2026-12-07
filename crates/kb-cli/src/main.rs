@@ -85,6 +85,9 @@ enum Cmd {
     VerifyAnswers {
         #[arg(long, value_enum, default_value = "text")]
         format: Format,
+        /// Treat warnings as failures (like `validate --strict`).
+        #[arg(long)]
+        strict: bool,
     },
 }
 
@@ -259,7 +262,7 @@ fn run(cli: Cli) -> Result<i32, String> {
                 ))
             }
         }
-        Cmd::VerifyAnswers { format } => {
+        Cmd::VerifyAnswers { format, strict } => {
             let (kb, contract) = load_kb(&cli.kb)?;
             let report = validate::validate(&kb, &contract);
             // verify-answers surfaces only QA/answer diagnostics (KB009/KB013).
@@ -273,6 +276,11 @@ fn run(cli: Cli) -> Result<i32, String> {
                 .iter()
                 .filter(|d| d.severity == Severity::Error)
                 .count();
+            let warnings = qa_diags.len() - errors;
+            let mut passed = errors == 0;
+            if (strict || contract.validation.deny_warnings) && warnings > 0 {
+                passed = false;
+            }
             let sub = ValidationReport {
                 kb_root: report.kb_root.clone(),
                 deterministic_only: true,
@@ -280,8 +288,8 @@ fn run(cli: Cli) -> Result<i32, String> {
                 qa_count: report.qa_count,
                 answer_count: report.answer_count,
                 errors,
-                warnings: qa_diags.len() - errors,
-                passed: errors == 0,
+                warnings,
+                passed,
                 diagnostics: qa_diags,
             };
             print_report(&sub, format);

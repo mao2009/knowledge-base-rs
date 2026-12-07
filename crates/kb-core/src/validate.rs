@@ -153,6 +153,7 @@ pub fn validate(kb: &KnowledgeBase, contract: &KnowledgeContract) -> ValidationR
 fn load_error_path(e: &crate::loader::LoadError) -> String {
     match e {
         crate::loader::LoadError::Io { path, .. } => path.clone(),
+        crate::loader::LoadError::Walk { path } => path.clone(),
         crate::loader::LoadError::Entry { path, .. } => path.clone(),
         crate::loader::LoadError::Yaml { path, .. } => path.clone(),
     }
@@ -670,8 +671,10 @@ fn check_answers(
         }
         // Speculation discipline: an answer that claims certainty while the
         // case forbids speculation must still cover all required evidence
-        // (checked above); here we flag certainty claims that cite retired
-        // or uncertain entries.
+        // (checked above); here we flag certainty claims that cite uncertain
+        // or retired entries. Retired grounds are unusable for confirmed
+        // claims (cf. KB008 philosophy): citing them with certainty would
+        // smuggle dead spec into a live answer.
         if a.claims_confirmed && !case.allow_speculation {
             for cited_id in &a.evidence_cited {
                 if let Some(t) = index.get(cited_id.as_str()) {
@@ -682,6 +685,15 @@ fn check_answers(
                             &a.qa_id,
                             format!("answer to '{}' claims certainty on uncertain evidence '{cited_id}'", a.qa_id),
                             "Mark the answer uncertain or confirm the evidence first; speculation is forbidden here.",
+                        ));
+                    }
+                    if t.status().is_some_and(|s| s.is_retired()) {
+                        out.push(Diagnostic::error(
+                            "KB013",
+                            "",
+                            &a.qa_id,
+                            format!("answer to '{}' claims certainty on retired evidence '{cited_id}'", a.qa_id),
+                            "Retired entries cannot ground a certain answer; cite the superseding entry or drop the certainty claim.",
                         ));
                     }
                 }

@@ -75,6 +75,25 @@ fn json_and_sarif_outputs_parse() {
 }
 
 #[test]
+fn verify_answers_strict_fails_on_qa_warning() {
+    // Fresh scaffold ships a QA case without required evidence (KB009 warning).
+    let dir = fresh_dir("strict");
+    assert!(Command::new(bin())
+        .arg("init")
+        .arg("--path")
+        .arg(&dir)
+        .status()
+        .unwrap()
+        .success());
+    let (code_default, _) = run(&dir, &["verify-answers"]);
+    assert_eq!(code_default, 0);
+    let (code_strict, out) = run(&dir, &["verify-answers", "--strict"]);
+    assert_eq!(code_strict, 1, "{out}");
+    assert!(out.contains("KB009"), "{out}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn validate_contract_rejects_bad_version() {
     let dir = fresh_dir("contract");
     std::fs::create_dir_all(&dir).unwrap();

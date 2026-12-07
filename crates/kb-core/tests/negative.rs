@@ -243,6 +243,26 @@ fn kb013_unfounded_answer_and_kb009_missing_coverage() {
 }
 
 #[test]
+fn kb013_certainty_on_retired_evidence() {
+    let c = codes(
+        "kb013ret",
+        &[
+            ("r.md", RULE),
+            ("o.md", "---\nid: OLD\nkind: rule\ntitle: O\nstatus: deprecated\nsummary: s\n---\nB\n"),
+        ],
+        &[(
+            "q.yaml",
+            "id: QA-1\nquestion: q?\nrequired_evidence: [RULE-1]\nrequired_concepts: []\nallow_speculation: false\n",
+        )],
+        &[(
+            "a.yaml",
+            "qa_id: QA-1\nevidence_cited: [RULE-1, OLD]\nclaims_confirmed: true\nnote: x\n",
+        )],
+    );
+    assert!(c.contains("KB013"), "{c:?}");
+}
+
+#[test]
 fn clean_baseline_passes() {
     let spec = good_spec("SPEC-1");
     let c = codes("clean", &[("s.md", &spec), ("r.md", RULE)], &[], &[]);
