@@ -1,0 +1,561 @@
+//! End-to-end store tests: init → add → get → search → update → verify →
+//! export → import → reindex, plus conflict, promotion, input, secret, size,
+//! schema, and corruption rules.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use kb_store::{
+    Index, Kind, ListFilter, NewRecord, SearchQuery, Status, Store, UpdateRequest, VerifyRequest,
+};
+
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn test_root(name: &str) -> PathBuf {
+    let n = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("kb-store-test-{}-{name}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn new_record(id: &str) -> NewRecord {
+    NewRecord {
+        id: id.to_string(),
+        kind: Kind::Fact,
+        title: format!("Title {id}"),
+        project: "bios".to_string(),
+        tags: vec!["boot".to_string()],
+        sources: vec![format!("src-{id}")],
+        issues: vec![],
+        prs: vec![],
+        commits: vec![],
+        related: vec![],
+        body: format!("Body of {id} about secure boot order."),
+    }
+}
+
+fn init_store(name: &str) -> (PathBuf, Store) {
+    let root = test_root(name);
+    let store = Store::init(&root).unwrap();
+    (root, store)
+}
+
+#[test]
+fn init_is_idempotent_and_layout_exists() {
+    let (root, _) = init_store("init");
+    Store::init(&root).unwrap();
+    assert!(root.join(".kb/knowledge").is_dir());
+    assert!(root.join(".kb/index.json").is_file());
+}
+
+#[test]
+fn open_refuses_non_store_dir() {
+    let root = test_root("open");
+    assert!(Store::open(&root).is_err());
+}
+
+#[test]
+fn add_get_roundtrip() {
+    let (_root, store) = init_store("add-get");
+    let added = store.add(new_record("KB-001"), false).unwrap();
+    assert_eq!(added.generation, 0);
+    assert_eq!(added.status, Status::Unverified);
+    let fetched = store.get("KB-001").unwrap();
+    assert_eq!(fetched, added);
+}
+
+#[test]
+fn duplicate_add_is_refused() {
+    let (_root, store) = init_store("dup");
+    store.add(new_record("KB-001"), false).unwrap();
+    let err = store.add(new_record("KB-001"), false).unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::AlreadyExists(_)));
+}
+
+#[test]
+fn invalid_ids_are_refused() {
+    let (_root, store) = init_store("bad-id");
+    for id in ["ab", "A", "has space", "../KB-001", "KB/001", "KB.001"] {
+        let mut input = new_record(id);
+        input.id = id.to_string();
+        assert!(store.add(input, false).is_err(), "{id}");
+    }
+    assert!(store.get("../KB-001").is_err());
+}
+
+#[test]
+fn update_bumps_generation_and_conflict_is_detected() {
+    let (_root, store) = init_store("conflict");
+    store.add(new_record("KB-001"), false).unwrap();
+    let updated = store
+        .update(
+            "KB-001",
+            UpdateRequest {
+                title: Some("New title".to_string()),
+                if_generation: Some(0),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(updated.generation, 1);
+    assert_eq!(updated.title, "New title");
+    let err = store
+        .update(
+            "KB-001",
+            UpdateRequest {
+                title: Some("Stale write".to_string()),
+                if_generation: Some(0),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap_err();
+    match err {
+        kb_store::StoreError::GenerationConflict {
+            expected, actual, ..
+        } => {
+            assert_eq!((expected, actual), (0, 1));
+        }
+        other => panic!("expected GenerationConflict, got {other:?}"),
+    }
+}
+
+#[test]
+fn verify_enforces_method_and_evidence() {
+    let (_root, store) = init_store("verify-rules");
+    store.add(new_record("KB-001"), false).unwrap();
+
+    // Missing method.
+    let err = store
+        .verify(
+            "KB-001",
+            VerifyRequest {
+                method: "   ".to_string(),
+                evidence: vec!["KB-002".to_string()],
+                verifier: None,
+                note: None,
+                if_generation: None,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::MissingMethod));
+
+    // Self-claim method.
+    for method in ["self", "self-claim", "AI self claim"] {
+        let err = store
+            .verify(
+                "KB-001",
+                VerifyRequest {
+                    method: method.to_string(),
+                    evidence: vec!["KB-002".to_string()],
+                    verifier: None,
+                    note: None,
+                    if_generation: None,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, kb_store::StoreError::SelfClaim(_)),
+            "{method}: {err:?}"
+        );
+    }
+
+    // No evidence.
+    let err = store
+        .verify(
+            "KB-001",
+            VerifyRequest {
+                method: "hardware-manual".to_string(),
+                evidence: vec![],
+                verifier: None,
+                note: None,
+                if_generation: None,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::MissingEvidence));
+
+    // Unknown evidence.
+    let err = store
+        .verify(
+            "KB-001",
+            VerifyRequest {
+                method: "hardware-manual".to_string(),
+                evidence: vec!["KB-999".to_string()],
+                verifier: None,
+                note: None,
+                if_generation: None,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::UnknownEvidence(_)));
+
+    // Self evidence.
+    let err = store
+        .verify(
+            "KB-001",
+            VerifyRequest {
+                method: "hardware-manual".to_string(),
+                evidence: vec!["KB-001".to_string()],
+                verifier: None,
+                note: None,
+                if_generation: None,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::SelfClaim(_)));
+}
+
+#[test]
+fn verify_success_and_frozen_update() {
+    let (_root, store) = init_store("verify-ok");
+    store.add(new_record("KB-001"), false).unwrap();
+    store.add(new_record("KB-002"), false).unwrap();
+    let verified = store
+        .verify(
+            "KB-001",
+            VerifyRequest {
+                method: "hardware-manual".to_string(),
+                evidence: vec!["KB-002".to_string()],
+                verifier: Some("tech-writer".to_string()),
+                note: None,
+                if_generation: Some(0),
+            },
+        )
+        .unwrap();
+    assert_eq!(verified.status, Status::Verified);
+    assert_eq!(verified.generation, 1);
+    assert!(verified.verification.is_some());
+
+    // Verified records refuse normal updates.
+    let err = store
+        .update(
+            "KB-001",
+            UpdateRequest {
+                title: Some("Edit after verify".to_string()),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::ReadOnlyStatus(_, _)));
+
+    // Verified cannot move to invalidated directly.
+    let err = store.invalidate("KB-001", None, None).unwrap_err();
+    assert!(matches!(
+        err,
+        kb_store::StoreError::InvalidTransition { .. }
+    ));
+}
+
+#[test]
+fn dispute_and_invalidate_transitions() {
+    let (_root, store) = init_store("dispute");
+    store.add(new_record("KB-001"), false).unwrap();
+    let disputed = store
+        .dispute("KB-001", Some("conflicting manual".to_string()), None)
+        .unwrap();
+    assert_eq!(disputed.status, Status::Disputed);
+    let invalid = store
+        .invalidate("KB-001", Some("retracted".to_string()), None)
+        .unwrap();
+    assert_eq!(invalid.status, Status::Invalidated);
+    assert_eq!(
+        invalid.verification.unwrap().note.as_deref(),
+        Some("retracted")
+    );
+}
+
+#[test]
+fn supersede_requires_existing_target() {
+    let (_root, store) = init_store("supersede");
+    store.add(new_record("KB-001"), false).unwrap();
+    let err = store.supersede("KB-001", "KB-999", None).unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::NotFound(_)));
+    store.add(new_record("KB-002"), false).unwrap();
+    let old = store.supersede("KB-001", "KB-002", None).unwrap();
+    assert_eq!(old.status, Status::Superseded);
+    assert_eq!(old.superseded_by.as_deref(), Some("KB-002"));
+}
+
+#[test]
+fn search_filters_and_verified_first() {
+    let (_root, store) = init_store("search");
+    let mut first = new_record("KB-001");
+    first.body = "secure boot key enrollment".to_string();
+    store.add(first, false).unwrap();
+    let mut second = new_record("KB-002");
+    second.kind = Kind::Hypothesis;
+    second.tags = vec!["other".to_string()];
+    second.project = "firmware".to_string();
+    second.issues = vec!["ISS-7".to_string()];
+    second.prs = vec!["PR-8".to_string()];
+    second.commits = vec!["abcdef123".to_string()];
+    second.body = "SECURE BOOT audit".to_string();
+    store.add(second, false).unwrap();
+    let mut third = new_record("KB-003");
+    third.tags = vec!["unrelated".to_string()];
+    third.body = "Quarterly rotation schedule for on-call duties.".to_string();
+    store.add(third, false).unwrap();
+    // Verify KB-002 so it ranks first among "secure boot" hits.
+    store
+        .verify(
+            "KB-002",
+            VerifyRequest {
+                method: "audit-log".to_string(),
+                evidence: vec!["KB-001".to_string()],
+                verifier: None,
+                note: None,
+                if_generation: None,
+            },
+        )
+        .unwrap();
+
+    let hits = store
+        .search(&SearchQuery {
+            text: "secure boot".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].id, "KB-002");
+    assert_eq!(hits[1].id, "KB-001");
+    assert!(!hits[0].sources.is_empty());
+    assert_eq!(hits[0].status, Status::Verified);
+
+    // Kind filter.
+    let hits = store
+        .search(&SearchQuery {
+            kinds: vec![Kind::Hypothesis],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, "KB-002");
+
+    // Tag / project / issue / pr / sha filters.
+    for query in [
+        SearchQuery {
+            tags: vec!["other".to_string()],
+            ..Default::default()
+        },
+        SearchQuery {
+            project: Some("firmware".to_string()),
+            ..Default::default()
+        },
+        SearchQuery {
+            issue: Some("ISS-7".to_string()),
+            ..Default::default()
+        },
+        SearchQuery {
+            pr: Some("PR-8".to_string()),
+            ..Default::default()
+        },
+        SearchQuery {
+            sha: Some("abcdef".to_string()),
+            ..Default::default()
+        },
+        SearchQuery {
+            related: Some("KB-001".to_string()),
+            ..Default::default()
+        },
+    ] {
+        let hits = store.search(&query).unwrap();
+        assert!(hits.iter().any(|h| h.id == "KB-002"), "{query:?}");
+    }
+
+    // Supersede KB-003; it must vanish from default search.
+    store.supersede("KB-003", "KB-001", None).unwrap();
+    let hits = store.search(&SearchQuery::default()).unwrap();
+    assert!(!hits.iter().any(|h| h.id == "KB-003"));
+    let hits = store
+        .search(&SearchQuery {
+            include_superseded: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(hits.iter().any(|h| h.id == "KB-003"));
+}
+
+#[test]
+fn list_filters() {
+    let (_root, store) = init_store("list");
+    store.add(new_record("KB-001"), false).unwrap();
+    let mut second = new_record("KB-002");
+    second.kind = Kind::Decision;
+    store.add(second, false).unwrap();
+    let all = store.list(&ListFilter::default()).unwrap();
+    assert_eq!(all.len(), 2);
+    let filtered = store
+        .list(&ListFilter {
+            kinds: vec![Kind::Decision],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].id, "KB-002");
+    let tagged = store
+        .list(&ListFilter {
+            tag: Some("boot".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(tagged.len(), 2);
+}
+
+#[test]
+fn secrets_refused_unless_allowed() {
+    let (_root, store) = init_store("secrets");
+    let mut input = new_record("KB-001");
+    input.body = "deploy token ghp_deadbeef123".to_string();
+    let err = store.add(input.clone(), false).unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::SecretDetected(_)));
+    let added = store.add(input, true).unwrap();
+    assert_eq!(added.id, "KB-001");
+}
+
+#[test]
+fn oversized_body_is_refused() {
+    let (_root, store) = init_store("size");
+    let mut input = new_record("KB-001");
+    input.body = "x".repeat(256 * 1024 + 1);
+    let err = store.add(input, false).unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::TooLarge(_)));
+}
+
+#[test]
+fn unknown_schema_fails_closed() {
+    let (root, store) = init_store("schema");
+    store.add(new_record("KB-001"), false).unwrap();
+    let path = root.join(".kb/knowledge/KB-001.md");
+    let content = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        content.replace("schema_version: 1", "schema_version: 99"),
+    )
+    .unwrap();
+    let err = store.get("KB-001").unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::UnknownSchema(99)));
+}
+
+#[test]
+fn corrupt_file_is_detected() {
+    let (root, store) = init_store("corrupt");
+    store.add(new_record("KB-001"), false).unwrap();
+    fs::write(
+        root.join(".kb/knowledge/KB-001.md"),
+        "definitely not front-matter",
+    )
+    .unwrap();
+    let err = store.get("KB-001").unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::Corrupt { .. }));
+    let report = store.validate().unwrap();
+    assert!(!report.is_ok());
+}
+
+#[test]
+fn reindex_is_regenerable_and_corruption_detected() {
+    let (root, store) = init_store("reindex");
+    store.add(new_record("KB-001"), false).unwrap();
+    store.add(new_record("KB-002"), false).unwrap();
+    let index = store.reindex().unwrap();
+    assert_eq!(index.len(), 2);
+    fs::remove_file(root.join(".kb/index.json")).unwrap();
+    assert!(store.load_index().is_err());
+    let rebuilt = store.reindex().unwrap();
+    assert_eq!(rebuilt.len(), 2);
+    fs::write(root.join(".kb/index.json"), "{broken json").unwrap();
+    let err = store.load_index().unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::IndexCorrupt { .. }));
+    // Repair via reindex and confirm the snapshot parses again.
+    let repaired = store.reindex().unwrap();
+    assert_eq!(repaired.len(), 2);
+    let loaded: Index = store.load_index().unwrap();
+    assert_eq!(loaded.entries.len(), 2);
+}
+
+#[test]
+fn export_import_roundtrip() {
+    let (_root, store) = init_store("export");
+    store.add(new_record("KB-001"), false).unwrap();
+    store.add(new_record("KB-002"), false).unwrap();
+    let payload = store.export_json().unwrap();
+
+    let (_root2, store2) = init_store("import");
+    let report = store2.import_json(&payload, false).unwrap();
+    assert!(report.is_ok());
+    assert_eq!(report.imported, 2);
+    assert_eq!(store2.get("KB-001").unwrap().title, "Title KB-001");
+
+    // Re-importing the same payload reports duplicates.
+    let report = store2.import_json(&payload, false).unwrap();
+    assert!(!report.is_ok());
+    assert_eq!(report.imported, 0);
+    assert_eq!(report.errors.len(), 2);
+}
+
+#[test]
+fn lock_contention_and_stale_replacement() {
+    let (_root, store) = init_store("lock");
+    // A live lock (own PID, fresh timestamp) blocks writers.
+    let lock_path = store.lock_path();
+    fs::write(
+        &lock_path,
+        format!("pid={} time={}\n", std::process::id(), kb_now_secs()),
+    )
+    .unwrap();
+    let err = store.add(new_record("KB-001"), false).unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::Locked(_)));
+    // An ancient lock from a dead PID is stale and replaced.
+    fs::write(&lock_path, format!("pid={} time=1\n", u32::MAX - 7)).unwrap();
+    store.add(new_record("KB-001"), false).unwrap();
+    assert!(store.get("KB-001").is_ok());
+    // The lock is released after the write.
+    assert!(!lock_path.exists());
+}
+
+fn kb_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[test]
+fn validate_passes_on_healthy_store() {
+    let (_root, store) = init_store("healthy");
+    store.add(new_record("KB-001"), false).unwrap();
+    store.add(new_record("KB-002"), false).unwrap();
+    store
+        .verify(
+            "KB-001",
+            VerifyRequest {
+                method: "manual-review".to_string(),
+                evidence: vec!["KB-002".to_string()],
+                verifier: None,
+                note: None,
+                if_generation: None,
+            },
+        )
+        .unwrap();
+    let report = store.validate().unwrap();
+    assert!(report.is_ok(), "{:?}", report.errors);
+    assert_eq!(report.checked, 2);
+}
+
+#[test]
+fn validate_flags_dangling_evidence() {
+    let (root, store) = init_store("dangling");
+    store.add(new_record("KB-001"), false).unwrap();
+    store.add(new_record("KB-002"), false).unwrap();
+    // Bypass the verify-time existence check by editing the file directly.
+    let path = root.join(".kb/knowledge/KB-001.md");
+    let content = fs::read_to_string(&path).unwrap();
+    fs::write(&path, content.replace("evidence: []", "evidence: [KB-404]")).unwrap();
+    let report = store.validate().unwrap();
+    assert!(!report.is_ok());
+    assert!(report.errors.iter().any(|e| e.contains("KB-404")));
+}

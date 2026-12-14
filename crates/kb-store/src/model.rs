@@ -1,0 +1,497 @@
+//! Record model: kind/status vocabularies and the canonical
+//! Markdown + YAML front-matter file format.
+//!
+//! Canonical layout: `<root>/.kb/knowledge/<ID>.md` where the ID matches
+//! `^[A-Z0-9][A-Z0-9_-]{1,63}$` (so `..` and `/` can never appear).
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::StoreError;
+
+/// Canonical schema version. Unknown versions fail closed.
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+/// Minimum record-ID length in bytes (IDs are pure ASCII).
+pub const MIN_ID_LEN: usize = 2;
+/// Maximum record-ID length in bytes.
+pub const MAX_ID_LEN: usize = 64;
+
+/// Record kind vocabulary (spec §5). Kind and status are independent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Fact,
+    Observation,
+    Decision,
+    Contract,
+    Hypothesis,
+    Failure,
+    Procedure,
+    Limitation,
+    OpenQuestion,
+}
+
+impl Kind {
+    /// Canonical string form.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fact => "fact",
+            Self::Observation => "observation",
+            Self::Decision => "decision",
+            Self::Contract => "contract",
+            Self::Hypothesis => "hypothesis",
+            Self::Failure => "failure",
+            Self::Procedure => "procedure",
+            Self::Limitation => "limitation",
+            Self::OpenQuestion => "open_question",
+        }
+    }
+}
+
+/// Verification status vocabulary (spec §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Unverified,
+    Verified,
+    Disputed,
+    Superseded,
+    Invalidated,
+}
+
+impl Status {
+    /// Canonical string form.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unverified => "unverified",
+            Self::Verified => "verified",
+            Self::Disputed => "disputed",
+            Self::Superseded => "superseded",
+            Self::Invalidated => "invalidated",
+        }
+    }
+}
+
+/// Allowed verification transitions (spec: verification only, MVP):
+/// - `unverified -> verified | disputed | invalidated`
+/// - `disputed -> verified | invalidated`
+/// - any live (`unverified` | `verified` | `disputed`) `-> superseded`
+///   (`superseded_by` required; enforced by the store).
+/// - Terminal states (`superseded`, `invalidated`) have no outgoing edges.
+pub fn can_transition(from: Status, to: Status) -> bool {
+    if from == to {
+        return false;
+    }
+    match (from, to) {
+        (_, Status::Superseded) => {
+            matches!(
+                from,
+                Status::Unverified | Status::Verified | Status::Disputed
+            )
+        }
+        (Status::Unverified, Status::Verified)
+        | (Status::Unverified, Status::Disputed)
+        | (Status::Unverified, Status::Invalidated)
+        | (Status::Disputed, Status::Verified)
+        | (Status::Disputed, Status::Invalidated) => true,
+        _ => false,
+    }
+}
+
+/// Content edits are refused in these states; corrections go through a new
+/// entry linked with `related` (spec §5).
+pub fn is_content_frozen(status: Status) -> bool {
+    matches!(
+        status,
+        Status::Verified | Status::Superseded | Status::Invalidated
+    )
+}
+
+/// Validate a record ID against `^[A-Z0-9][A-Z0-9_-]{1,63}$`.
+///
+/// The charset excludes `.` and `/`, so a valid ID can never escape the
+/// canonical `<root>/.kb/knowledge/<ID>.md` path.
+pub fn validate_id(id: &str) -> Result<(), StoreError> {
+    let bytes = id.as_bytes();
+    if bytes.len() < MIN_ID_LEN || bytes.len() > MAX_ID_LEN {
+        return Err(StoreError::InvalidId(id.to_string()));
+    }
+    if !is_upper_alnum(bytes[0]) {
+        return Err(StoreError::InvalidId(id.to_string()));
+    }
+    let rest_ok = bytes[1..]
+        .iter()
+        .all(|b| is_upper_alnum(*b) || *b == b'_' || *b == b'-');
+    if !rest_ok {
+        return Err(StoreError::InvalidId(id.to_string()));
+    }
+    Ok(())
+}
+
+fn is_upper_alnum(byte: u8) -> bool {
+    byte.is_ascii_uppercase() || byte.is_ascii_digit()
+}
+
+/// Verification provenance recorded on promotion to `verified`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Verification {
+    /// How the record was verified (never a bare self-claim).
+    pub method: String,
+    /// Who/what performed the verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier: Option<String>,
+    /// RFC 3339 timestamp of verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<String>,
+    /// Optional note (also carries invalidation reasons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// YAML front-matter of a canonical record file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrontMatter {
+    pub id: String,
+    pub kind: Kind,
+    pub title: String,
+    pub status: Status,
+    pub project: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub schema_version: u32,
+    pub generation: u64,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub issues: Vec<String>,
+    #[serde(default)]
+    pub prs: Vec<String>,
+    #[serde(default)]
+    pub commits: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    #[serde(default)]
+    pub related: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<Verification>,
+}
+
+/// A knowledge record: front-matter plus the Markdown body.
+///
+/// The body is quote-only display text; it is never executed by CLI/MCP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    pub id: String,
+    pub kind: Kind,
+    pub title: String,
+    pub status: Status,
+    pub project: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub schema_version: u32,
+    pub generation: u64,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub issues: Vec<String>,
+    #[serde(default)]
+    pub prs: Vec<String>,
+    #[serde(default)]
+    pub commits: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    #[serde(default)]
+    pub related: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<Verification>,
+    /// Markdown body. Excluded from the YAML front-matter block.
+    #[serde(default)]
+    pub body: String,
+}
+
+impl Record {
+    /// Split a record into its front-matter half.
+    pub fn front_matter(&self) -> FrontMatter {
+        FrontMatter {
+            id: self.id.clone(),
+            kind: self.kind,
+            title: self.title.clone(),
+            status: self.status,
+            project: self.project.clone(),
+            created_at: self.created_at.clone(),
+            updated_at: self.updated_at.clone(),
+            schema_version: self.schema_version,
+            generation: self.generation,
+            tags: self.tags.clone(),
+            sources: self.sources.clone(),
+            issues: self.issues.clone(),
+            prs: self.prs.clone(),
+            commits: self.commits.clone(),
+            method: self.method.clone(),
+            evidence: self.evidence.clone(),
+            related: self.related.clone(),
+            supersedes: self.supersedes.clone(),
+            superseded_by: self.superseded_by.clone(),
+            verification: self.verification.clone(),
+        }
+    }
+
+    /// Recombine front-matter with a body, enforcing schema and ID rules.
+    ///
+    /// `expected_id` is the file-stem ID when known; a mismatch is corruption.
+    pub fn from_front_matter(
+        fm: FrontMatter,
+        body: String,
+        path: &Path,
+        expected_id: Option<&str>,
+    ) -> Result<Self, StoreError> {
+        let corrupt = |reason: String| StoreError::Corrupt {
+            path: path.display().to_string(),
+            reason,
+        };
+        if fm.schema_version != CURRENT_SCHEMA_VERSION {
+            return Err(StoreError::UnknownSchema(fm.schema_version));
+        }
+        validate_id(&fm.id).map_err(|_| corrupt(format!("invalid record id '{}'", fm.id)))?;
+        if let Some(expected) = expected_id {
+            if fm.id != expected {
+                return Err(corrupt(format!(
+                    "id '{}' does not match filename '{expected}'",
+                    fm.id
+                )));
+            }
+        }
+        if fm.title.trim().is_empty() {
+            return Err(corrupt("title must not be empty".to_string()));
+        }
+        if fm.project.trim().is_empty() {
+            return Err(corrupt("project must not be empty".to_string()));
+        }
+        Ok(Self {
+            id: fm.id,
+            kind: fm.kind,
+            title: fm.title,
+            status: fm.status,
+            project: fm.project,
+            created_at: fm.created_at,
+            updated_at: fm.updated_at,
+            schema_version: fm.schema_version,
+            generation: fm.generation,
+            tags: fm.tags,
+            sources: fm.sources,
+            issues: fm.issues,
+            prs: fm.prs,
+            commits: fm.commits,
+            method: fm.method,
+            evidence: fm.evidence,
+            related: fm.related,
+            supersedes: fm.supersedes,
+            superseded_by: fm.superseded_by,
+            verification: fm.verification,
+            body,
+        })
+    }
+
+    /// Parse canonical `---\n<yaml>\n---\n<markdown>` content.
+    pub fn parse_canonical(path: &Path, content: &str) -> Result<Self, StoreError> {
+        let corrupt = |reason: String| StoreError::Corrupt {
+            path: path.display().to_string(),
+            reason,
+        };
+        let after_open = content
+            .strip_prefix("---")
+            .ok_or_else(|| corrupt("missing opening '---'".to_string()))?;
+        let front_start = if let Some(rest) = after_open.strip_prefix("\r\n") {
+            rest
+        } else if let Some(rest) = after_open.strip_prefix('\n') {
+            rest
+        } else {
+            return Err(corrupt("missing newline after opening '---'".to_string()));
+        };
+        // Scan for the closing delimiter line `---`.
+        let mut yaml_end: Option<usize> = None;
+        let mut offset = 0usize;
+        for line in front_start.split_inclusive('\n') {
+            if line.trim_end_matches(['\r', '\n']) == "---" {
+                yaml_end = Some(offset + line.len());
+                break;
+            }
+            offset += line.len();
+        }
+        let body_off = yaml_end.ok_or_else(|| corrupt("missing closing '---'".to_string()))?;
+        let delim_start = body_off - delimiter_len(front_start, body_off);
+        let yaml_src = front_start[..delim_start].to_string();
+        let body = front_start[body_off..].to_string();
+        let fm: FrontMatter = serde_yaml::from_str(&yaml_src)
+            .map_err(|err| corrupt(format!("bad front-matter: {err}")))?;
+        Self::from_front_matter(fm, body, path, None)
+    }
+
+    /// Render canonical file content (`---` fenced YAML + Markdown body).
+    pub fn render_canonical(&self) -> Result<String, StoreError> {
+        let mut yaml = serde_yaml::to_string(&self.front_matter())?;
+        if !yaml.ends_with('\n') {
+            yaml.push('\n');
+        }
+        let mut out = String::with_capacity(yaml.len() + self.body.len() + 8);
+        out.push_str("---\n");
+        out.push_str(&yaml);
+        out.push_str("---\n");
+        out.push_str(&self.body);
+        Ok(out)
+    }
+}
+
+/// Full delimiter length (`---` plus its line ending) for the delimiter line
+/// ending at `body_off` (offsets come from `split_inclusive('\n')`, so the
+/// trailing newline is included).
+fn delimiter_len(front_start: &str, body_off: usize) -> usize {
+    let before = &front_start[..body_off];
+    let line_len = match before.trim_end_matches(['\r', '\n']).rfind('\n') {
+        Some(pos) => before.trim_end_matches(['\r', '\n']).len() - pos - 1,
+        None => before.trim_end_matches(['\r', '\n']).len(),
+    };
+    if before.ends_with("\r\n") {
+        line_len + 2
+    } else if before.ends_with('\n') {
+        line_len + 1
+    } else {
+        line_len
+    }
+}
+
+/// Canonical filename for an ID (`<ID>.md`).
+pub fn filename_for(id: &str) -> String {
+    format!("{id}.md")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{can_transition, validate_id, Kind, Record, Status};
+
+    #[test]
+    fn accepts_valid_ids() {
+        for id in ["AB", "A1", "KB-001", "FACT_X", "9LIVES", "A-B_C-9"] {
+            assert!(validate_id(id).is_ok(), "{id}");
+        }
+        let long = format!("A{}", "B".repeat(63));
+        assert_eq!(long.len(), 64);
+        assert!(validate_id(&long).is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_ids() {
+        for id in [
+            "",
+            "A",
+            "aB",
+            "-AB",
+            "_AB",
+            "AB/CD",
+            "../AB",
+            "AB.CD",
+            "AB CD",
+            "áb",
+            "AB!",
+            &format!("A{}", "B".repeat(64)),
+        ] {
+            assert!(validate_id(id).is_err(), "{id}");
+        }
+    }
+
+    #[test]
+    fn transition_table() {
+        use Status::{Disputed, Invalidated, Superseded, Unverified, Verified};
+        assert!(can_transition(Unverified, Verified));
+        assert!(can_transition(Unverified, Disputed));
+        assert!(can_transition(Unverified, Invalidated));
+        assert!(can_transition(Unverified, Superseded));
+        assert!(can_transition(Disputed, Verified));
+        assert!(can_transition(Disputed, Invalidated));
+        assert!(can_transition(Disputed, Superseded));
+        assert!(can_transition(Verified, Superseded));
+        assert!(!can_transition(Verified, Verified));
+        assert!(!can_transition(Verified, Invalidated));
+        assert!(!can_transition(Verified, Disputed));
+        assert!(!can_transition(Verified, Unverified));
+        assert!(!can_transition(Superseded, Verified));
+        assert!(!can_transition(Invalidated, Verified));
+        assert!(!can_transition(Disputed, Disputed));
+    }
+
+    #[test]
+    fn canonical_roundtrip() {
+        let record = Record {
+            id: "KB-001".to_string(),
+            kind: Kind::Fact,
+            title: "Boot order".to_string(),
+            status: Status::Unverified,
+            project: "bios".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+            schema_version: 1,
+            generation: 0,
+            tags: vec!["boot".to_string()],
+            sources: vec![],
+            issues: vec![],
+            prs: vec![],
+            commits: vec![],
+            method: None,
+            evidence: vec![],
+            related: vec![],
+            supersedes: None,
+            superseded_by: None,
+            verification: None,
+            body: "Body with --- inside\nand more.\n".to_string(),
+        };
+        let rendered = record.render_canonical().unwrap();
+        let path = std::path::Path::new("/tmp/KB-001.md");
+        let parsed = Record::parse_canonical(path, &rendered).unwrap();
+        assert_eq!(parsed, record);
+    }
+
+    #[test]
+    fn unknown_schema_fails_closed() {
+        let src = "---\nid: KB-001\nkind: fact\ntitle: T\nstatus: unverified\nproject: p\ncreated_at: c\nupdated_at: u\nschema_version: 2\ngeneration: 0\n---\nbody\n";
+        let path = std::path::Path::new("/tmp/KB-001.md");
+        match Record::parse_canonical(path, src) {
+            Err(super::super::StoreError::UnknownSchema(2)) => {}
+            other => panic!("expected UnknownSchema, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_kind_fails_closed() {
+        let src = "---\nid: KB-001\nkind: rumor\ntitle: T\nstatus: unverified\nproject: p\ncreated_at: c\nupdated_at: u\nschema_version: 1\ngeneration: 0\n---\nbody\n";
+        let path = std::path::Path::new("/tmp/KB-001.md");
+        assert!(matches!(
+            Record::parse_canonical(path, src),
+            Err(super::super::StoreError::Corrupt { .. })
+        ));
+    }
+
+    #[test]
+    fn missing_delimiters_are_corrupt() {
+        let path = std::path::Path::new("/tmp/KB-001.md");
+        assert!(Record::parse_canonical(path, "no front matter").is_err());
+        assert!(Record::parse_canonical(path, "---\nid: x\n").is_err());
+    }
+}

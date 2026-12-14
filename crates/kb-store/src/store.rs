@@ -1,0 +1,811 @@
+//! Atomic persistent store for knowledge records.
+//!
+//! Layout under `root`:
+//! - `.kb/knowledge/<ID>.md` — canonical record files (source of truth)
+//! - `.kb/index.json` — regenerable snapshot (see [`crate::index`])
+//! - `.kb/lock` — lockfile held during mutations (see [`crate::lock`])
+//!
+//! Every mutation holds the lock, checks the `generation` counter, and
+//! writes through a temp file + rename so readers never see a torn file.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use walkdir::WalkDir;
+
+use crate::error::StoreError;
+use crate::index::{Index, INDEX_VERSION};
+use crate::lock::LockGuard;
+use crate::model::{
+    can_transition, filename_for, is_content_frozen, validate_id, Kind, Record, Status,
+    Verification, CURRENT_SCHEMA_VERSION,
+};
+use crate::search::{self, SearchHit, SearchQuery};
+use crate::secrets::contains_secret;
+use crate::{now_rfc3339, now_secs};
+
+/// Maximum Markdown body size (256 KiB).
+pub const MAX_BODY_BYTES: usize = 256 * 1024;
+/// Maximum whole-file size (1 MiB).
+pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Counter for unique temp-file names within this process.
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Input for [`Store::add`]. New records always start `unverified` at
+/// `generation` 0; promotion goes through [`Store::verify`].
+#[derive(Debug, Clone)]
+pub struct NewRecord {
+    pub id: String,
+    pub kind: Kind,
+    pub title: String,
+    pub project: String,
+    pub tags: Vec<String>,
+    pub sources: Vec<String>,
+    pub issues: Vec<String>,
+    pub prs: Vec<String>,
+    pub commits: Vec<String>,
+    pub related: Vec<String>,
+    pub body: String,
+}
+
+/// Content fields for [`Store::update`]. `None` leaves the field unchanged.
+/// Status changes are not allowed here; use the transition methods.
+#[derive(Debug, Clone, Default)]
+pub struct UpdateRequest {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub project: Option<String>,
+    pub kind: Option<Kind>,
+    pub tags: Option<Vec<String>>,
+    pub sources: Option<Vec<String>>,
+    pub issues: Option<Vec<String>>,
+    pub prs: Option<Vec<String>>,
+    pub commits: Option<Vec<String>>,
+    pub method: Option<String>,
+    pub evidence: Option<Vec<String>>,
+    pub related: Option<Vec<String>>,
+    /// Refuse when the stored generation differs (conflict detection).
+    pub if_generation: Option<u64>,
+}
+
+/// Input for [`Store::verify`].
+#[derive(Debug, Clone)]
+pub struct VerifyRequest {
+    /// Verification method. Bare self-claims (`self`, `self-claim`, ...) are
+    /// refused: AI self-report alone never verifies a record.
+    pub method: String,
+    /// Evidence record IDs (at least one, all must exist, never self).
+    pub evidence: Vec<String>,
+    pub verifier: Option<String>,
+    pub note: Option<String>,
+    /// Refuse when the stored generation differs (conflict detection).
+    pub if_generation: Option<u64>,
+}
+
+/// Filters for [`Store::list`]. Empty collections / `None` mean "any".
+#[derive(Debug, Clone, Default)]
+pub struct ListFilter {
+    pub kinds: Vec<Kind>,
+    pub statuses: Vec<Status>,
+    pub project: Option<String>,
+    pub tag: Option<String>,
+}
+
+/// Result of [`Store::validate`].
+#[derive(Debug, Clone, Default)]
+pub struct ValidationReport {
+    /// Number of record files examined.
+    pub checked: usize,
+    /// Human-readable problems; empty means the store is healthy.
+    pub errors: Vec<String>,
+}
+
+impl ValidationReport {
+    /// True when no problems were found.
+    pub fn is_ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+/// Result of [`Store::import_json`].
+#[derive(Debug, Clone, Default)]
+pub struct ImportReport {
+    /// Records successfully imported.
+    pub imported: usize,
+    /// Per-record failures (import continues past them).
+    pub errors: Vec<String>,
+}
+
+impl ImportReport {
+    /// True when every record imported.
+    pub fn is_ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+/// The knowledge store rooted at `root` (which contains `.kb/`).
+#[derive(Debug, Clone)]
+pub struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    /// Create a new store at `root`, making `.kb/knowledge` and seeding an
+    /// empty `.kb/index.json` when missing. Idempotent.
+    pub fn init(root: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let store = Self {
+            root: root.as_ref().to_path_buf(),
+        };
+        fs::create_dir_all(store.knowledge_dir())?;
+        if !store.index_path().exists() {
+            let index = Index::empty();
+            fs::write(store.index_path(), serde_json::to_string_pretty(&index)?)?;
+        }
+        Ok(store)
+    }
+
+    /// Open an existing store. Errors when `.kb/knowledge` is missing.
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let store = Self {
+            root: root.as_ref().to_path_buf(),
+        };
+        if !store.knowledge_dir().is_dir() {
+            return Err(StoreError::InvalidPath(format!(
+                "not a kb store: {} is missing .kb/knowledge",
+                store.root.display()
+            )));
+        }
+        Ok(store)
+    }
+
+    /// Store root (the directory containing `.kb`).
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Path of the `.kb` directory.
+    pub fn kb_dir(&self) -> PathBuf {
+        self.root.join(".kb")
+    }
+
+    /// Path of the canonical knowledge directory.
+    pub fn knowledge_dir(&self) -> PathBuf {
+        self.kb_dir().join("knowledge")
+    }
+
+    /// Path of the regenerable index snapshot.
+    pub fn index_path(&self) -> PathBuf {
+        self.kb_dir().join("index.json")
+    }
+
+    /// Path of the lockfile.
+    pub fn lock_path(&self) -> PathBuf {
+        self.kb_dir().join("lock")
+    }
+
+    /// Canonical path for an ID, validating it first.
+    fn record_path(&self, id: &str) -> Result<PathBuf, StoreError> {
+        validate_id(id)?;
+        Ok(self.knowledge_dir().join(filename_for(id)))
+    }
+
+    /// Add a new record. Duplicate IDs are refused.
+    pub fn add(&self, input: NewRecord, allow_secrets: bool) -> Result<Record, StoreError> {
+        validate_id(&input.id)?;
+        let _lock = LockGuard::acquire(&self.kb_dir())?;
+        let path = self.record_path(&input.id)?;
+        if path.exists() {
+            return Err(StoreError::AlreadyExists(input.id.clone()));
+        }
+        let now = now_rfc3339();
+        let record = Record {
+            id: input.id,
+            kind: input.kind,
+            title: input.title,
+            status: Status::Unverified,
+            project: input.project,
+            created_at: now.clone(),
+            updated_at: now,
+            schema_version: CURRENT_SCHEMA_VERSION,
+            generation: 0,
+            tags: input.tags,
+            sources: input.sources,
+            issues: input.issues,
+            prs: input.prs,
+            commits: input.commits,
+            method: None,
+            evidence: Vec::new(),
+            related: input.related,
+            supersedes: None,
+            superseded_by: None,
+            verification: None,
+            body: input.body,
+        };
+        self.check_record_writable(&record, allow_secrets)?;
+        self.write_record_unlocked(&record)?;
+        Ok(record)
+    }
+
+    /// Read a record by ID.
+    pub fn get(&self, id: &str) -> Result<Record, StoreError> {
+        let path = self.record_path(id)?;
+        self.read_record(&path, Some(id))
+    }
+
+    /// List records matching `filter`, ordered by ID.
+    pub fn list(&self, filter: &ListFilter) -> Result<Vec<Record>, StoreError> {
+        let mut records = self.read_all_sorted()?;
+        records.retain(|record| {
+            if !filter.kinds.is_empty() && !filter.kinds.contains(&record.kind) {
+                return false;
+            }
+            if !filter.statuses.is_empty() && !filter.statuses.contains(&record.status) {
+                return false;
+            }
+            if let Some(project) = &filter.project {
+                if record.project != *project {
+                    return false;
+                }
+            }
+            if let Some(tag) = &filter.tag {
+                if !record.tags.contains(tag) {
+                    return false;
+                }
+            }
+            true
+        });
+        Ok(records)
+    }
+
+    /// Edit content fields of a live record (`unverified`/`disputed` only).
+    pub fn update(
+        &self,
+        id: &str,
+        req: UpdateRequest,
+        allow_secrets: bool,
+    ) -> Result<Record, StoreError> {
+        let _lock = LockGuard::acquire(&self.kb_dir())?;
+        let path = self.record_path(id)?;
+        let mut record = self.read_record(&path, Some(id))?;
+        check_generation(&record, req.if_generation)?;
+        if is_content_frozen(record.status) {
+            return Err(StoreError::ReadOnlyStatus(
+                record.id.clone(),
+                record.status.as_str().to_string(),
+            ));
+        }
+        if let Some(title) = req.title {
+            record.title = title;
+        }
+        if let Some(body) = req.body {
+            record.body = body;
+        }
+        if let Some(project) = req.project {
+            record.project = project;
+        }
+        if let Some(kind) = req.kind {
+            record.kind = kind;
+        }
+        if let Some(tags) = req.tags {
+            record.tags = tags;
+        }
+        if let Some(sources) = req.sources {
+            record.sources = sources;
+        }
+        if let Some(issues) = req.issues {
+            record.issues = issues;
+        }
+        if let Some(prs) = req.prs {
+            record.prs = prs;
+        }
+        if let Some(commits) = req.commits {
+            record.commits = commits;
+        }
+        if let Some(method) = req.method {
+            record.method = Some(method);
+        }
+        if let Some(evidence) = req.evidence {
+            record.evidence = evidence;
+        }
+        if let Some(related) = req.related {
+            record.related = related;
+        }
+        if record.title.trim().is_empty() {
+            return Err(corrupt(&path, "title must not be empty"));
+        }
+        if record.project.trim().is_empty() {
+            return Err(corrupt(&path, "project must not be empty"));
+        }
+        record.generation += 1;
+        record.updated_at = now_rfc3339();
+        self.check_record_writable(&record, allow_secrets)?;
+        self.write_record_unlocked(&record)?;
+        Ok(record)
+    }
+
+    /// Promote a record to `verified`. Requires a real method plus at least
+    /// one existing evidence ID; self-claims and self-evidence are refused.
+    pub fn verify(&self, id: &str, req: VerifyRequest) -> Result<Record, StoreError> {
+        let method = req.method.trim().to_string();
+        if method.is_empty() {
+            return Err(StoreError::MissingMethod);
+        }
+        reject_self_claim(&method)?;
+        if req.evidence.is_empty() {
+            return Err(StoreError::MissingEvidence);
+        }
+        let _lock = LockGuard::acquire(&self.kb_dir())?;
+        let path = self.record_path(id)?;
+        let mut record = self.read_record(&path, Some(id))?;
+        check_generation(&record, req.if_generation)?;
+        for evidence_id in &req.evidence {
+            if evidence_id == id {
+                return Err(StoreError::SelfClaim(format!(
+                    "record '{id}' cites itself as evidence"
+                )));
+            }
+            validate_id(evidence_id)
+                .map_err(|_| StoreError::UnknownEvidence(evidence_id.clone()))?;
+            let evidence_path = self.record_path(evidence_id)?;
+            if !evidence_path.exists() {
+                return Err(StoreError::UnknownEvidence(evidence_id.clone()));
+            }
+        }
+        self.transition_unlocked(&mut record, Status::Verified, req.if_generation)?;
+        let now = now_rfc3339();
+        record.method = Some(method.clone());
+        record.evidence = req.evidence;
+        record.verification = Some(Verification {
+            method,
+            verifier: req.verifier,
+            verified_at: Some(now),
+            note: req.note,
+        });
+        self.write_record_unlocked(&record)?;
+        Ok(record)
+    }
+
+    /// Mark a record `disputed` (`unverified -> disputed`).
+    pub fn dispute(
+        &self,
+        id: &str,
+        note: Option<String>,
+        if_generation: Option<u64>,
+    ) -> Result<Record, StoreError> {
+        let _lock = LockGuard::acquire(&self.kb_dir())?;
+        let path = self.record_path(id)?;
+        let mut record = self.read_record(&path, Some(id))?;
+        self.transition_unlocked(&mut record, Status::Disputed, if_generation)?;
+        if note.is_some() {
+            record.verification = Some(Verification {
+                method: "dispute".to_string(),
+                verifier: None,
+                verified_at: Some(now_rfc3339()),
+                note,
+            });
+        }
+        self.write_record_unlocked(&record)?;
+        Ok(record)
+    }
+
+    /// Mark a record `invalidated`, optionally recording a reason.
+    pub fn invalidate(
+        &self,
+        id: &str,
+        reason: Option<String>,
+        if_generation: Option<u64>,
+    ) -> Result<Record, StoreError> {
+        let _lock = LockGuard::acquire(&self.kb_dir())?;
+        let path = self.record_path(id)?;
+        let mut record = self.read_record(&path, Some(id))?;
+        self.transition_unlocked(&mut record, Status::Invalidated, if_generation)?;
+        record.verification = Some(Verification {
+            method: "invalidate".to_string(),
+            verifier: None,
+            verified_at: Some(now_rfc3339()),
+            note: reason,
+        });
+        self.write_record_unlocked(&record)?;
+        Ok(record)
+    }
+
+    /// Mark a record `superseded` by another record, which must exist.
+    pub fn supersede(
+        &self,
+        id: &str,
+        superseded_by: &str,
+        if_generation: Option<u64>,
+    ) -> Result<Record, StoreError> {
+        validate_id(superseded_by).map_err(|_| StoreError::InvalidId(superseded_by.to_string()))?;
+        let _lock = LockGuard::acquire(&self.kb_dir())?;
+        let target_path = self.record_path(superseded_by)?;
+        if !target_path.exists() {
+            return Err(StoreError::NotFound(superseded_by.to_string()));
+        }
+        let path = self.record_path(id)?;
+        let mut record = self.read_record(&path, Some(id))?;
+        self.transition_unlocked(&mut record, Status::Superseded, if_generation)?;
+        record.superseded_by = Some(superseded_by.to_string());
+        self.write_record_unlocked(&record)?;
+        Ok(record)
+    }
+
+    /// Substring search over the canonical files with verified-first ranking.
+    pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, StoreError> {
+        let records = self.read_all_sorted()?;
+        Ok(search::apply(&records, query))
+    }
+
+    /// Rebuild `.kb/index.json` from the canonical files.
+    pub fn reindex(&self) -> Result<Index, StoreError> {
+        let _lock = LockGuard::acquire(&self.kb_dir())?;
+        self.reindex_unlocked()
+    }
+
+    /// Load `.kb/index.json`, failing on malformed content or versions.
+    pub fn load_index(&self) -> Result<Index, StoreError> {
+        let path = self.index_path();
+        let content = fs::read_to_string(&path).map_err(|err| StoreError::IndexCorrupt {
+            path: path.display().to_string(),
+            reason: format!("cannot read index: {err}"),
+        })?;
+        let index: Index =
+            serde_json::from_str(&content).map_err(|err| StoreError::IndexCorrupt {
+                path: path.display().to_string(),
+                reason: format!("malformed index: {err}"),
+            })?;
+        if index.version != INDEX_VERSION {
+            return Err(StoreError::IndexCorrupt {
+                path: path.display().to_string(),
+                reason: format!(
+                    "unknown index version {} (expected {INDEX_VERSION})",
+                    index.version
+                ),
+            });
+        }
+        Ok(index)
+    }
+
+    /// Check every canonical file plus cross-references and the index.
+    /// Never fails fast: all problems are collected into the report.
+    pub fn validate(&self) -> Result<ValidationReport, StoreError> {
+        let mut report = ValidationReport::default();
+        let mut ids: BTreeMap<String, Record> = BTreeMap::new();
+        for path in self.record_files()? {
+            let stem = file_stem(&path);
+            match self.read_record(&path, Some(&stem)) {
+                Ok(record) => {
+                    if ids.contains_key(&record.id) {
+                        report.errors.push(format!(
+                            "duplicate record id '{}' ({} and previous file)",
+                            record.id,
+                            path.display()
+                        ));
+                    }
+                    ids.insert(record.id.clone(), record);
+                }
+                Err(err) => report.errors.push(format!("{}: {err}", path.display())),
+            }
+        }
+        report.checked = ids.len() + report.errors.len();
+        for record in ids.values() {
+            for evidence_id in &record.evidence {
+                if !ids.contains_key(evidence_id) {
+                    report.errors.push(format!(
+                        "record '{}' cites missing evidence id '{evidence_id}'",
+                        record.id
+                    ));
+                }
+            }
+            if let Some(target) = &record.superseded_by {
+                if !ids.contains_key(target) {
+                    report.errors.push(format!(
+                        "record '{}' superseded_by missing id '{target}'",
+                        record.id
+                    ));
+                }
+            }
+            if record.status == Status::Verified {
+                if record.method.as_ref().map_or(true, |m| m.trim().is_empty()) {
+                    report
+                        .errors
+                        .push(format!("verified record '{}' has no method", record.id));
+                }
+                if record.evidence.is_empty() {
+                    report
+                        .errors
+                        .push(format!("verified record '{}' has no evidence", record.id));
+                }
+            }
+        }
+        if let Err(err) = self.load_index() {
+            report
+                .errors
+                .push(format!("index {}: {err}", self.index_path().display()));
+        }
+        Ok(report)
+    }
+
+    /// Export every record (front-matter fields plus body) as JSON.
+    pub fn export_json(&self) -> Result<String, StoreError> {
+        let records = self.read_all_sorted()?;
+        Ok(serde_json::to_string_pretty(&records)?)
+    }
+
+    /// Import records exported with [`Store::export_json`]. Continues past
+    /// per-record failures and reports them; duplicate IDs are errors.
+    pub fn import_json(
+        &self,
+        payload: &str,
+        allow_secrets: bool,
+    ) -> Result<ImportReport, StoreError> {
+        let records: Vec<Record> = serde_json::from_str(payload)?;
+        let _lock = LockGuard::acquire(&self.kb_dir())?;
+        let mut report = ImportReport::default();
+        for mut record in records {
+            let label = if record.id.is_empty() {
+                "<missing id>".to_string()
+            } else {
+                record.id.clone()
+            };
+            if let Err(err) = self.check_imported(&record, allow_secrets) {
+                report.errors.push(format!("record '{label}': {err}"));
+                continue;
+            }
+            let path = self.record_path(&record.id)?;
+            if path.exists() {
+                report
+                    .errors
+                    .push(format!("record '{label}': duplicate id"));
+                continue;
+            }
+            // Normalize bookkeeping the importer must not forge.
+            if record.schema_version != CURRENT_SCHEMA_VERSION {
+                report.errors.push(format!(
+                    "record '{label}': unknown schema_version {}",
+                    record.schema_version
+                ));
+                continue;
+            }
+            record.generation = 0;
+            match self.write_record_unlocked(&record) {
+                Ok(()) => report.imported += 1,
+                Err(err) => report.errors.push(format!("record '{label}': {err}")),
+            }
+        }
+        Ok(report)
+    }
+
+    /// Read all canonical files, ordered by ID. Any corruption is an error.
+    fn read_all_sorted(&self) -> Result<Vec<Record>, StoreError> {
+        let mut records = Vec::new();
+        for path in self.record_files()? {
+            let stem = file_stem(&path);
+            records.push(self.read_record(&path, Some(&stem))?);
+        }
+        records.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(records)
+    }
+
+    /// Canonical `*.md` files directly under the knowledge directory.
+    fn record_files(&self) -> Result<Vec<PathBuf>, StoreError> {
+        let mut files = Vec::new();
+        for entry in WalkDir::new(self.knowledge_dir())
+            .min_depth(1)
+            .max_depth(1)
+            .follow_links(false)
+        {
+            let entry =
+                entry.map_err(|err| StoreError::InvalidPath(format!("walk failed: {err}")))?;
+            let path = entry.path().to_path_buf();
+            if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
+                files.push(path);
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    /// Parse one canonical file with size, schema, and ID checks.
+    fn read_record(&self, path: &Path, expected_id: Option<&str>) -> Result<Record, StoreError> {
+        if let Some(id) = expected_id {
+            validate_id(id)?;
+        }
+        let metadata = fs::metadata(path).map_err(|_| StoreError::NotFound(path_label(path)))?;
+        if metadata.len() > MAX_FILE_BYTES {
+            return Err(StoreError::TooLarge(format!(
+                "{} is {} bytes (limit {MAX_FILE_BYTES})",
+                path.display(),
+                metadata.len()
+            )));
+        }
+        let content = fs::read_to_string(path).map_err(|err| StoreError::Corrupt {
+            path: path.display().to_string(),
+            reason: format!("cannot read as UTF-8: {err}"),
+        })?;
+        let record = Record::parse_canonical(path, &content)?;
+        if let Some(expected) = expected_id {
+            if record.id != expected {
+                return Err(corrupt(
+                    path,
+                    format!("id '{}' does not match filename '{expected}'", record.id),
+                ));
+            }
+        }
+        Ok(record)
+    }
+
+    /// Enforce size limits and secret refusal before a write.
+    fn check_record_writable(
+        &self,
+        record: &Record,
+        allow_secrets: bool,
+    ) -> Result<(), StoreError> {
+        if record.body.len() > MAX_BODY_BYTES {
+            return Err(StoreError::TooLarge(format!(
+                "record '{}' body is {} bytes (limit {MAX_BODY_BYTES})",
+                record.id,
+                record.body.len()
+            )));
+        }
+        if !allow_secrets {
+            let scanned = format!(
+                "{}\n{}\n{}\n{}",
+                record.title,
+                record.body,
+                record.sources.join("\n"),
+                record.method.clone().unwrap_or_default()
+            );
+            if contains_secret(&scanned) {
+                return Err(StoreError::SecretDetected(format!(
+                    "record '{}'",
+                    record.id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate an imported record (ID, schema, sizes, secrets).
+    fn check_imported(&self, record: &Record, allow_secrets: bool) -> Result<(), StoreError> {
+        validate_id(&record.id)?;
+        if record.schema_version != CURRENT_SCHEMA_VERSION {
+            return Err(StoreError::UnknownSchema(record.schema_version));
+        }
+        if record.title.trim().is_empty() {
+            return Err(StoreError::Corrupt {
+                path: "<import>".to_string(),
+                reason: "title must not be empty".to_string(),
+            });
+        }
+        self.check_record_writable(record, allow_secrets)?;
+        let rendered = record.render_canonical()?;
+        if rendered.len() as u64 > MAX_FILE_BYTES {
+            return Err(StoreError::TooLarge(format!(
+                "record '{}' renders to {} bytes (limit {MAX_FILE_BYTES})",
+                record.id,
+                rendered.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Core transition: generation check + state-machine edge + bookkeeping.
+    /// The caller writes the record afterwards.
+    fn transition_unlocked(
+        &self,
+        record: &mut Record,
+        to: Status,
+        if_generation: Option<u64>,
+    ) -> Result<(), StoreError> {
+        check_generation(record, if_generation)?;
+        let from = record.status;
+        if !can_transition(from, to) {
+            return Err(StoreError::InvalidTransition {
+                id: record.id.clone(),
+                from: from.as_str().to_string(),
+                to: to.as_str().to_string(),
+            });
+        }
+        record.status = to;
+        record.generation += 1;
+        record.updated_at = now_rfc3339();
+        Ok(())
+    }
+
+    /// Serialize, size-check, and atomically persist one record, then
+    /// refresh the index snapshot.
+    fn write_record_unlocked(&self, record: &Record) -> Result<(), StoreError> {
+        let rendered = record.render_canonical()?;
+        if rendered.len() as u64 > MAX_FILE_BYTES {
+            return Err(StoreError::TooLarge(format!(
+                "record '{}' renders to {} bytes (limit {MAX_FILE_BYTES})",
+                record.id,
+                rendered.len()
+            )));
+        }
+        let path = self.record_path(&record.id)?;
+        atomic_write(&path, rendered.as_bytes())?;
+        self.reindex_unlocked()?;
+        Ok(())
+    }
+
+    /// Rebuild the index snapshot (caller must hold the lock).
+    fn reindex_unlocked(&self) -> Result<Index, StoreError> {
+        let records = self.read_all_sorted()?;
+        let index = Index::from_records(&records);
+        let payload = serde_json::to_string_pretty(&index)?;
+        atomic_write(&self.index_path(), payload.as_bytes())?;
+        Ok(index)
+    }
+}
+
+/// File-stem string of a record path ("" when missing/non-UTF8).
+fn file_stem(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Refuse `--if-generation` mismatches.
+fn check_generation(record: &Record, if_generation: Option<u64>) -> Result<(), StoreError> {
+    if let Some(expected) = if_generation {
+        if record.generation != expected {
+            return Err(StoreError::GenerationConflict {
+                id: record.id.clone(),
+                expected,
+                actual: record.generation,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Refuse bare self-claim methods on `verify`.
+fn reject_self_claim(method: &str) -> Result<(), StoreError> {
+    let lower = method.to_lowercase();
+    let bare = matches!(lower.as_str(), "self" | "ai" | "self-claim" | "self_claim");
+    let phrased = lower.contains("self-claim")
+        || lower.contains("self_claim")
+        || lower.contains("self claim");
+    if bare || phrased {
+        return Err(StoreError::SelfClaim(format!(
+            "method '{method}' is a bare self-claim; cite an independent method"
+        )));
+    }
+    Ok(())
+}
+
+/// Build a [`StoreError::Corrupt`] for `path`.
+fn corrupt(path: &Path, reason: impl Into<String>) -> StoreError {
+    StoreError::Corrupt {
+        path: path.display().to_string(),
+        reason: reason.into(),
+    }
+}
+
+/// Fallback label when a file cannot even be statted.
+fn path_label(path: &Path) -> String {
+    path.display().to_string()
+}
+
+/// Write `bytes` to `path` atomically via temp file + rename.
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| StoreError::InvalidPath(format!("no parent dir for {}", path.display())))?;
+    let unique = TMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp = dir.join(format!(
+        ".tmp-{}-{}-{}",
+        std::process::id(),
+        now_secs(),
+        unique
+    ));
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
