@@ -606,10 +606,39 @@ impl Store {
                 }
             }
         }
-        if let Err(err) = self.load_index() {
-            report
-                .errors
-                .push(format!("index {}: {err}", self.index_path().display()));
+        match self.load_index() {
+            Err(err) => report.errors.push(format!(
+                "index {}: {err}; re-run `kb reindex` to regenerate",
+                self.index_path().display()
+            )),
+            Ok(index) => {
+                // Cross-check only: the index is never a source of truth, so
+                // every drift found here is actionable via reindex, never by
+                // editing canonical files to match the index (KB-R08).
+                for record in ids.values() {
+                    match index.find(&record.id) {
+                        None => report.errors.push(format!(
+                            "record '{}' missing from index (stale index: re-run `kb reindex` to regenerate)",
+                            record.id
+                        )),
+                        Some(entry) if entry.generation != record.generation => {
+                            report.errors.push(format!(
+                                "record '{}' generation mismatch: canonical {}, index {} (stale index: re-run `kb reindex` to regenerate)",
+                                record.id, record.generation, entry.generation
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                for entry in &index.entries {
+                    if !ids.contains_key(&entry.id) {
+                        report.errors.push(format!(
+                            "index entry '{}' has no canonical file (stale index: re-run `kb reindex` to regenerate)",
+                            entry.id
+                        ));
+                    }
+                }
+            }
         }
         Ok(report)
     }
@@ -881,7 +910,16 @@ impl Store {
         }
         let path = self.record_path(&record.id)?;
         atomic_write(&path, rendered.as_bytes())?;
-        self.reindex_unlocked()?;
+        // The canonical write above already succeeded, so a reindex failure
+        // must not masquerade as a failed write (the new generation is
+        // already bumped on disk). Report it distinctly so callers recover
+        // with `kb reindex` instead of retrying the mutation (KB-R07).
+        self.reindex_unlocked()
+            .map_err(|err| StoreError::IndexSync {
+                id: record.id.clone(),
+                generation: record.generation,
+                reason: err.to_string(),
+            })?;
         Ok(())
     }
 

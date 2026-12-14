@@ -59,6 +59,18 @@ pub enum StoreError {
     /// `.kb/index.json` that cannot be parsed or fails version checks.
     #[error("corrupt index '{path}': {reason}")]
     IndexCorrupt { path: String, reason: String },
+    /// Canonical record persisted but the `.kb/index.json` refresh failed.
+    ///
+    /// The canonical file is the source of truth and already holds the new
+    /// `generation`; nothing needs re-registering (retrying the mutation
+    /// would hit `AlreadyExists` or a generation conflict). Re-run
+    /// `kb reindex` to rebuild the snapshot from the canonical files.
+    #[error("index sync failed for '{id}' (generation {generation}): canonical record persisted but index update failed ({reason}); re-run `kb reindex` to regenerate the index, do not re-add the record")]
+    IndexSync {
+        id: String,
+        generation: u64,
+        reason: String,
+    },
     /// Body (>256KiB) or whole-file (>1MiB) limit exceeded.
     #[error("record too large: {0}")]
     TooLarge(String),

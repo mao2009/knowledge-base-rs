@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kb_store::{
-    Index, Kind, ListFilter, NewRecord, SearchQuery, Status, Store, UpdateRequest, VerifyRequest,
+    Index, IndexEntry, Kind, ListFilter, NewRecord, SearchQuery, Status, Store, UpdateRequest,
+    VerifyRequest,
 };
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -968,4 +969,176 @@ fn validate_flags_verified_citing_revoked_evidence() {
             .any(|e| e.contains("KB-MAIN") && e.contains("KB-EV2") && e.contains("revoked")),
         "{report:?}"
     );
+}
+
+#[test]
+fn index_sync_failure_is_distinct_and_recoverable() {
+    // KB-R07: the canonical write succeeds but the index refresh fails, so
+    // the mutation must surface a distinct error carrying id + generation
+    // (not a generic write failure), and a later reindex must recover.
+    let (root, store) = init_store("index-sync");
+    // Fault injection: block the snapshot path with a directory so the
+    // atomic index rewrite fails while the canonical write still succeeds.
+    fs::remove_file(root.join(".kb/index.json")).unwrap();
+    fs::create_dir(root.join(".kb/index.json")).unwrap();
+    let err = store.add(new_record("KB-001"), false).unwrap_err();
+    let message = err.to_string();
+    match err {
+        kb_store::StoreError::IndexSync { id, generation, .. } => {
+            assert_eq!(id, "KB-001");
+            assert_eq!(generation, 0);
+        }
+        other => panic!("expected IndexSync, got {other:?}"),
+    }
+    assert!(message.contains("reindex"), "{message}");
+    assert!(message.contains("KB-001"), "{message}");
+    // The canonical record persisted despite the index failure: no duplicate
+    // registration is needed (retrying the add hits AlreadyExists, and the
+    // generation is already bumped on disk).
+    let fetched = store.get("KB-001").unwrap();
+    assert_eq!(fetched.id, "KB-001");
+    assert_eq!(fetched.generation, 0);
+    let dup = store.add(new_record("KB-001"), false).unwrap_err();
+    assert!(
+        matches!(dup, kb_store::StoreError::AlreadyExists(_)),
+        "{dup:?}"
+    );
+    // Recovery: unblock the snapshot path and reindex rebuilds it.
+    fs::remove_dir(root.join(".kb/index.json")).unwrap();
+    let rebuilt = store.reindex().unwrap();
+    assert_eq!(rebuilt.len(), 1);
+    let report = store.validate().unwrap();
+    assert!(report.is_ok(), "{report:?}");
+}
+
+#[test]
+fn validate_flags_record_missing_from_index() {
+    // KB-R08: a record absent from the snapshot is stale-index drift, and
+    // reindex (not re-adding) is the recovery.
+    let (root, store) = init_store("validate-stale-missing");
+    store.add(new_record("KB-001"), false).unwrap();
+    store.add(new_record("KB-002"), false).unwrap();
+    assert!(store.validate().unwrap().is_ok());
+    // Drop one entry from the snapshot without touching canonical files.
+    let mut index: Index =
+        serde_json::from_str(&fs::read_to_string(root.join(".kb/index.json")).unwrap()).unwrap();
+    index.entries.retain(|entry| entry.id != "KB-002");
+    fs::write(
+        root.join(".kb/index.json"),
+        serde_json::to_string_pretty(&index).unwrap(),
+    )
+    .unwrap();
+    let report = store.validate().unwrap();
+    assert!(!report.is_ok(), "{report:?}");
+    assert!(
+        report.errors.iter().any(|e| e.contains("KB-002")
+            && e.contains("missing from index")
+            && e.contains("reindex")),
+        "{report:?}"
+    );
+    // Canonical files are untouched and reindex recovers.
+    assert_eq!(store.get("KB-002").unwrap().title, "Title KB-002");
+    assert_eq!(store.reindex().unwrap().len(), 2);
+    assert!(store.validate().unwrap().is_ok());
+}
+
+#[test]
+fn validate_flags_ghost_index_entry() {
+    // KB-R08: a snapshot entry with no canonical file is stale-index drift.
+    let (root, store) = init_store("validate-ghost");
+    store.add(new_record("KB-001"), false).unwrap();
+    assert!(store.validate().unwrap().is_ok());
+    let mut index: Index =
+        serde_json::from_str(&fs::read_to_string(root.join(".kb/index.json")).unwrap()).unwrap();
+    index.entries.push(IndexEntry {
+        id: "KB-GHOST".to_string(),
+        kind: Kind::Fact,
+        status: Status::Unverified,
+        title: "Ghost".to_string(),
+        project: "bios".to_string(),
+        tags: vec![],
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+        generation: 0,
+    });
+    fs::write(
+        root.join(".kb/index.json"),
+        serde_json::to_string_pretty(&index).unwrap(),
+    )
+    .unwrap();
+    let report = store.validate().unwrap();
+    assert!(!report.is_ok(), "{report:?}");
+    assert!(
+        report.errors.iter().any(|e| e.contains("KB-GHOST")
+            && e.contains("no canonical file")
+            && e.contains("reindex")),
+        "{report:?}"
+    );
+    // The ghost is not a record: get() still reports it missing, and
+    // reindex drops the phantom entry.
+    assert!(store.get("KB-GHOST").is_err());
+    assert_eq!(store.reindex().unwrap().len(), 1);
+    assert!(store.validate().unwrap().is_ok());
+}
+
+#[test]
+fn validate_flags_generation_mismatch_with_index() {
+    // KB-R08: canonical-vs-snapshot generation skew is stale-index drift.
+    let (root, store) = init_store("validate-gen-skew");
+    store.add(new_record("KB-001"), false).unwrap();
+    assert!(store.validate().unwrap().is_ok());
+    let mut index: Index =
+        serde_json::from_str(&fs::read_to_string(root.join(".kb/index.json")).unwrap()).unwrap();
+    index.entries[0].generation = 99;
+    fs::write(
+        root.join(".kb/index.json"),
+        serde_json::to_string_pretty(&index).unwrap(),
+    )
+    .unwrap();
+    let report = store.validate().unwrap();
+    assert!(!report.is_ok(), "{report:?}");
+    assert!(
+        report.errors.iter().any(|e| e.contains("KB-001")
+            && e.contains("generation mismatch")
+            && e.contains("reindex")),
+        "{report:?}"
+    );
+    // The canonical record is untouched (generation 0) and reindex resyncs.
+    assert_eq!(store.get("KB-001").unwrap().generation, 0);
+    assert_eq!(store.reindex().unwrap().len(), 1);
+    assert!(store.validate().unwrap().is_ok());
+}
+
+#[test]
+fn validate_flags_corrupt_and_missing_index() {
+    // KB-R08: a corrupt or missing snapshot is reported as an actionable
+    // error (not a second source of truth), and reindex regenerates it.
+    let (root, store) = init_store("validate-index-broken");
+    store.add(new_record("KB-001"), false).unwrap();
+    assert!(store.validate().unwrap().is_ok());
+    // Corrupt snapshot.
+    fs::write(root.join(".kb/index.json"), "{broken json").unwrap();
+    let report = store.validate().unwrap();
+    assert!(!report.is_ok(), "{report:?}");
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("index") && e.contains("reindex")),
+        "{report:?}"
+    );
+    // Missing snapshot.
+    fs::remove_file(root.join(".kb/index.json")).unwrap();
+    let report = store.validate().unwrap();
+    assert!(!report.is_ok(), "{report:?}");
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("index") && e.contains("reindex")),
+        "{report:?}"
+    );
+    // Canonical files survived both states and reindex regenerates.
+    assert_eq!(store.get("KB-001").unwrap().generation, 0);
+    assert_eq!(store.reindex().unwrap().len(), 1);
+    assert!(store.validate().unwrap().is_ok());
 }

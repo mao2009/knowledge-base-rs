@@ -156,10 +156,16 @@ fn symlinked_index_is_refused() {
 
     assert!(is_symlink_refusal(&store.load_index().unwrap_err()));
     assert!(is_symlink_refusal(&store.reindex().unwrap_err()));
-    // Writes funnel through the index snapshot, so they fail too.
-    assert!(is_symlink_refusal(
-        &store.add(new_record("KB-002"), false).unwrap_err()
-    ));
+    // Writes funnel through the index snapshot, so they fail too: the
+    // canonical write succeeds, then the snapshot refresh is refused and
+    // surfaces as the distinct IndexSync error (KB-R07) carrying the
+    // symlink refusal as its reason.
+    let err = store.add(new_record("KB-002"), false).unwrap_err();
+    assert!(
+        is_symlink_refusal(&err)
+            || matches!(&err, kb_store::StoreError::IndexSync { reason, .. } if reason.contains("symlink")),
+        "{err:?}"
+    );
 }
 
 #[cfg(unix)]
