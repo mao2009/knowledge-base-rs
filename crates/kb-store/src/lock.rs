@@ -28,8 +28,15 @@ pub struct LockGuard {
 
 impl LockGuard {
     /// Acquire the lock under `kb_dir` (the `.kb` directory itself).
+    ///
+    /// Fail closed on boundary swaps before anything else: a symlinked
+    /// `.kb` dir would move the lock (and every guarded write) outside the
+    /// store, and a symlinked lockfile would make the guard track the wrong
+    /// file. See [`crate::store`] for the Windows junction limitation.
     pub fn acquire(kb_dir: &Path) -> Result<Self, StoreError> {
+        crate::store::reject_symlink(kb_dir)?;
         let path = kb_dir.join("lock");
+        crate::store::reject_symlink(&path)?;
         if path.exists() {
             match fs::read_to_string(&path) {
                 Ok(content) => {
