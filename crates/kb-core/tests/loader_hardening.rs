@@ -184,3 +184,28 @@ fn unparseable_files_are_load_errors() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+#[cfg(unix)]
+fn fifo_entries_are_rejected_not_skipped() {
+    // F-OPT-1: a FIFO with a matching extension must surface a diagnostic
+    // instead of vanishing silently.
+    let dir = setup("fifo");
+    let fifo = dir.join("knowledge").join("FIFO.md");
+    let ret = unsafe {
+        extern "C" {
+            fn mkfifo(path: *const i8, mode: u32) -> i32;
+        }
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        mkfifo(c.as_ptr(), 0o600)
+    };
+    assert_eq!(ret, 0);
+    let kb = KnowledgeBase::load(&dir).unwrap();
+    assert!(
+        kb.entry_errors
+            .iter()
+            .any(|e| format!("{e}").contains("non-regular")),
+        "{:?}",
+        kb.entry_errors
+    );
+}

@@ -145,6 +145,14 @@ fn collect_files(dir: &Path, ext: &str, errors: &mut Vec<LoadError>) -> Vec<walk
                     });
                 } else if e.file_type().is_file() {
                     files.push(e);
+                } else {
+                    // F-OPT-1: FIFOs/sockets/devices must not vanish silently;
+                    // refuse them like symlinks (a stalled FIFO read would
+                    // otherwise hang validation with no diagnostic).
+                    errors.push(LoadError::Rejected {
+                        path: e.path().display().to_string(),
+                        reason: "non-regular file entries are refused (fail closed)".to_string(),
+                    });
                 }
             }
             Err(e) => errors.push(LoadError::Walk {
