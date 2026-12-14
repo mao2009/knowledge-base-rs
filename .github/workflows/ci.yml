@@ -28,3 +28,6 @@ jobs:
         run: |
           ./target/release/knowledge-base --kb examples/sample-shipping validate
           ./target/release/knowledge-base --kb examples/sample-shipping verify-answers
+      - name: bios-demo (synthetic kb pilot)
+        run: |
+          KB_BIN=./target/release/kb ./examples/bios-demo/demo.sh
