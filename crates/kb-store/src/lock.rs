@@ -1,5 +1,11 @@
 //! `.kb/lock` lockfile: PID + timestamp with staleness detection.
 //!
+//! The lock is ADVISORY (KBINFRA-04): acquisition is check-then-create, not
+//! an atomic `O_EXCL` mutex, so two racing processes could both proceed.
+//! Mutual exclusion is best-effort; correctness under concurrency comes from
+//! atomic temp+rename writes plus the `generation` conflict check, which
+//! refuses stale read-modify-write cycles.
+//!
 //! Every mutating [`crate::Store`] operation holds the lock while writing.
 //! A lock older than [`STALE_AFTER_SECS`] seconds, or one whose PID no longer
 //! exists, is treated as stale and may be replaced. Anything else refuses

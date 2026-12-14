@@ -138,6 +138,7 @@ fn verify_enforces_method_and_evidence() {
                 verifier: None,
                 note: None,
                 if_generation: None,
+                allow_secrets: false,
             },
         )
         .unwrap_err();
@@ -154,6 +155,7 @@ fn verify_enforces_method_and_evidence() {
                     verifier: None,
                     note: None,
                     if_generation: None,
+                    allow_secrets: false,
                 },
             )
             .unwrap_err();
@@ -173,6 +175,7 @@ fn verify_enforces_method_and_evidence() {
                 verifier: None,
                 note: None,
                 if_generation: None,
+                allow_secrets: false,
             },
         )
         .unwrap_err();
@@ -188,6 +191,7 @@ fn verify_enforces_method_and_evidence() {
                 verifier: None,
                 note: None,
                 if_generation: None,
+                allow_secrets: false,
             },
         )
         .unwrap_err();
@@ -203,6 +207,7 @@ fn verify_enforces_method_and_evidence() {
                 verifier: None,
                 note: None,
                 if_generation: None,
+                allow_secrets: false,
             },
         )
         .unwrap_err();
@@ -223,6 +228,7 @@ fn verify_success_and_frozen_update() {
                 verifier: Some("tech-writer".to_string()),
                 note: None,
                 if_generation: Some(0),
+                allow_secrets: false,
             },
         )
         .unwrap();
@@ -244,7 +250,7 @@ fn verify_success_and_frozen_update() {
     assert!(matches!(err, kb_store::StoreError::ReadOnlyStatus(_, _)));
 
     // Verified cannot move to invalidated directly.
-    let err = store.invalidate("KB-001", None, None).unwrap_err();
+    let err = store.invalidate("KB-001", None, None, false).unwrap_err();
     assert!(matches!(
         err,
         kb_store::StoreError::InvalidTransition { .. }
@@ -256,11 +262,16 @@ fn dispute_and_invalidate_transitions() {
     let (_root, store) = init_store("dispute");
     store.add(new_record("KB-001"), false).unwrap();
     let disputed = store
-        .dispute("KB-001", Some("conflicting manual".to_string()), None)
+        .dispute(
+            "KB-001",
+            Some("conflicting manual".to_string()),
+            None,
+            false,
+        )
         .unwrap();
     assert_eq!(disputed.status, Status::Disputed);
     let invalid = store
-        .invalidate("KB-001", Some("retracted".to_string()), None)
+        .invalidate("KB-001", Some("retracted".to_string()), None, false)
         .unwrap();
     assert_eq!(invalid.status, Status::Invalidated);
     assert_eq!(
@@ -310,6 +321,7 @@ fn search_filters_and_verified_first() {
                 verifier: None,
                 note: None,
                 if_generation: None,
+                allow_secrets: false,
             },
         )
         .unwrap();
@@ -538,6 +550,7 @@ fn validate_passes_on_healthy_store() {
                 verifier: None,
                 note: None,
                 if_generation: None,
+                allow_secrets: false,
             },
         )
         .unwrap();
@@ -558,4 +571,113 @@ fn validate_flags_dangling_evidence() {
     let report = store.validate().unwrap();
     assert!(!report.is_ok());
     assert!(report.errors.iter().any(|e| e.contains("KB-404")));
+}
+
+#[test]
+fn verify_note_secrets_refused_unless_allowed() {
+    // KBINFRA-01: promotion/transition note fields are scanned too.
+    let (_root, store) = init_store("verify-note-secret");
+    store.add(new_record("KB-001"), false).unwrap();
+    store.add(new_record("KB-002"), false).unwrap();
+    let err = store
+        .verify(
+            "KB-001",
+            VerifyRequest {
+                method: "doc-review".to_string(),
+                evidence: vec!["KB-002".to_string()],
+                verifier: None,
+                note: Some("token ghp_deadbeef123".to_string()),
+                if_generation: None,
+                allow_secrets: false,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::SecretDetected(_)));
+    let ok = store
+        .verify(
+            "KB-001",
+            VerifyRequest {
+                method: "doc-review".to_string(),
+                evidence: vec!["KB-002".to_string()],
+                verifier: None,
+                note: Some("token ghp_deadbeef123".to_string()),
+                if_generation: None,
+                allow_secrets: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(ok.status, Status::Verified);
+    let err = store
+        .dispute(
+            "KB-002",
+            Some("aws_secret_access_key=wJalr".to_string()),
+            None,
+            false,
+        )
+        .unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::SecretDetected(_)));
+    let err = store
+        .invalidate(
+            "KB-002",
+            Some("password = hunter2".to_string()),
+            None,
+            false,
+        )
+        .unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::SecretDetected(_)));
+}
+
+#[test]
+fn import_enforces_promotion_invariants() {
+    // KBINFRA-02: forged verified/superseded payloads are import errors.
+    let (_root, store) = init_store("import-gates");
+    store.add(new_record("KB-SEED"), false).unwrap();
+    let exported = store.export_json().unwrap();
+    let mut records: Vec<serde_json::Value> = serde_json::from_str(&exported).unwrap();
+    // Forge: verified without method/evidence.
+    records[0]["status"] = serde_json::Value::String("verified".to_string());
+    records[0].as_object_mut().unwrap().remove("method");
+    records[0]["evidence"] = serde_json::Value::Array(vec![]);
+    // Forge: superseded without superseded_by.
+    let mut second = records[0].clone();
+    second["id"] = serde_json::Value::String("KB-Y".to_string());
+    second["status"] = serde_json::Value::String("superseded".to_string());
+    let payload = serde_json::to_string(&vec![records[0].clone(), second]).unwrap();
+    let (_root2, store2) = init_store("import-gates-2");
+    let report = store2.import_json(&payload, false).unwrap();
+    assert_eq!(report.imported, 0, "{report:?}");
+    assert_eq!(report.errors.len(), 2, "{report:?}");
+}
+
+#[test]
+fn self_claim_normalization_has_no_trivial_bypass() {
+    // KBINFRA-03: separator-stripped variants are refused as well.
+    let (_root, store) = init_store("selfclaim");
+    store.add(new_record("KB-001"), false).unwrap();
+    store.add(new_record("KB-002"), false).unwrap();
+    for method in [
+        "selfclaim",
+        "SelfClaim",
+        "self_report",
+        "self report",
+        "selfreport",
+    ] {
+        let err = store
+            .verify(
+                "KB-001",
+                VerifyRequest {
+                    method: method.to_string(),
+                    evidence: vec!["KB-002".to_string()],
+                    verifier: None,
+                    note: None,
+                    if_generation: None,
+                    allow_secrets: false,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, kb_store::StoreError::SelfClaim(_)),
+            "method '{method}' was not refused"
+        );
+    }
 }

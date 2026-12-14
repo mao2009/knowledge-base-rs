@@ -290,6 +290,7 @@ fn related_and_filtered_tools() {
                 verifier: None,
                 note: None,
                 if_generation: None,
+                allow_secrets: false,
             },
         )
         .unwrap();

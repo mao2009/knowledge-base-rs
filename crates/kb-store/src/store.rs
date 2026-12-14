@@ -83,6 +83,8 @@ pub struct VerifyRequest {
     pub note: Option<String>,
     /// Refuse when the stored generation differs (conflict detection).
     pub if_generation: Option<u64>,
+    /// Allow secret-like content in method/verifier/note (default: refuse).
+    pub allow_secrets: bool,
 }
 
 /// Filters for [`Store::list`]. Empty collections / `None` mean "any".
@@ -337,6 +339,18 @@ impl Store {
         if req.evidence.is_empty() {
             return Err(StoreError::MissingEvidence);
         }
+        if !req.allow_secrets {
+            let scanned = format!(
+                "{method}\n{}\n{}",
+                req.verifier.clone().unwrap_or_default(),
+                req.note.clone().unwrap_or_default()
+            );
+            if contains_secret(&scanned) {
+                return Err(StoreError::SecretDetected(format!(
+                    "verify note for '{id}'"
+                )));
+            }
+        }
         let _lock = LockGuard::acquire(&self.kb_dir())?;
         let path = self.record_path(id)?;
         let mut record = self.read_record(&path, Some(id))?;
@@ -374,7 +388,17 @@ impl Store {
         id: &str,
         note: Option<String>,
         if_generation: Option<u64>,
+        allow_secrets: bool,
     ) -> Result<Record, StoreError> {
+        if !allow_secrets {
+            if let Some(n) = &note {
+                if contains_secret(n) {
+                    return Err(StoreError::SecretDetected(format!(
+                        "dispute note for '{id}'"
+                    )));
+                }
+            }
+        }
         let _lock = LockGuard::acquire(&self.kb_dir())?;
         let path = self.record_path(id)?;
         let mut record = self.read_record(&path, Some(id))?;
@@ -397,7 +421,17 @@ impl Store {
         id: &str,
         reason: Option<String>,
         if_generation: Option<u64>,
+        allow_secrets: bool,
     ) -> Result<Record, StoreError> {
+        if !allow_secrets {
+            if let Some(r) = &reason {
+                if contains_secret(r) {
+                    return Err(StoreError::SecretDetected(format!(
+                        "invalidate reason for '{id}'"
+                    )));
+                }
+            }
+        }
         let _lock = LockGuard::acquire(&self.kb_dir())?;
         let path = self.record_path(id)?;
         let mut record = self.read_record(&path, Some(id))?;
@@ -682,6 +716,35 @@ impl Store {
             });
         }
         self.check_record_writable(record, allow_secrets)?;
+        // Import is a trust boundary: foreign payloads must satisfy the same
+        // promotion invariants as the verify/supersede gates (KBINFRA-02).
+        if record.status == Status::Verified {
+            if !record
+                .method
+                .as_deref()
+                .is_some_and(|m| !m.trim().is_empty())
+            {
+                return Err(StoreError::Corrupt {
+                    path: "<import>".to_string(),
+                    reason: format!("imported verified record '{}' has no method", record.id),
+                });
+            }
+            if record.evidence.is_empty() {
+                return Err(StoreError::Corrupt {
+                    path: "<import>".to_string(),
+                    reason: format!("imported verified record '{}' has no evidence", record.id),
+                });
+            }
+        }
+        if record.status == Status::Superseded && record.superseded_by.is_none() {
+            return Err(StoreError::Corrupt {
+                path: "<import>".to_string(),
+                reason: format!(
+                    "imported superseded record '{}' has no superseded_by",
+                    record.id
+                ),
+            });
+        }
         let rendered = record.render_canonical()?;
         if rendered.len() as u64 > MAX_FILE_BYTES {
             return Err(StoreError::TooLarge(format!(
@@ -768,10 +831,14 @@ fn check_generation(record: &Record, if_generation: Option<u64>) -> Result<(), S
 /// Refuse bare self-claim methods on `verify`.
 fn reject_self_claim(method: &str) -> Result<(), StoreError> {
     let lower = method.to_lowercase();
-    let bare = matches!(lower.as_str(), "self" | "ai" | "self-claim" | "self_claim");
-    let phrased = lower.contains("self-claim")
-        || lower.contains("self_claim")
-        || lower.contains("self claim");
+    // Normalize away separators so trivial renames (selfclaim, SelfClaim,
+    // self_report, ...) cannot bypass the gate (KBINFRA-03).
+    let normalized: String = lower
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_' | ' '))
+        .collect();
+    let bare = matches!(normalized.as_str(), "self" | "ai");
+    let phrased = normalized.contains("selfclaim") || normalized.contains("selfreport");
     if bare || phrased {
         return Err(StoreError::SelfClaim(format!(
             "method '{method}' is a bare self-claim; cite an independent method"

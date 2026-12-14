@@ -210,6 +210,8 @@ enum Cmd {
         note: Option<String>,
         #[arg(long)]
         if_generation: Option<u64>,
+        #[arg(long)]
+        allow_secrets: bool,
     },
     /// Mark a record `disputed`.
     Dispute {
@@ -218,6 +220,8 @@ enum Cmd {
         note: Option<String>,
         #[arg(long)]
         if_generation: Option<u64>,
+        #[arg(long)]
+        allow_secrets: bool,
     },
     /// Mark a record `invalidated`.
     Invalidate {
@@ -226,6 +230,8 @@ enum Cmd {
         reason: Option<String>,
         #[arg(long)]
         if_generation: Option<u64>,
+        #[arg(long)]
+        allow_secrets: bool,
     },
     /// Mark a record `superseded` by another (existing) record.
     Supersede {
@@ -465,6 +471,7 @@ fn run(cli: &Cli) -> Result<i32, String> {
             verifier,
             note,
             if_generation,
+            allow_secrets,
         } => {
             let store = open_store(&cli.root)?;
             let record = store
@@ -476,6 +483,7 @@ fn run(cli: &Cli) -> Result<i32, String> {
                         verifier: verifier.clone(),
                         note: note.clone(),
                         if_generation: *if_generation,
+                        allow_secrets: *allow_secrets,
                     },
                 )
                 .map_err(|err| err.to_string())?;
@@ -495,10 +503,11 @@ fn run(cli: &Cli) -> Result<i32, String> {
             id,
             note,
             if_generation,
+            allow_secrets,
         } => {
             let store = open_store(&cli.root)?;
             let record = store
-                .dispute(id, note.clone(), *if_generation)
+                .dispute(id, note.clone(), *if_generation, *allow_secrets)
                 .map_err(|err| err.to_string())?;
             emit(
                 cli.format,
@@ -516,10 +525,11 @@ fn run(cli: &Cli) -> Result<i32, String> {
             id,
             reason,
             if_generation,
+            allow_secrets,
         } => {
             let store = open_store(&cli.root)?;
             let record = store
-                .invalidate(id, reason.clone(), *if_generation)
+                .invalidate(id, reason.clone(), *if_generation, *allow_secrets)
                 .map_err(|err| err.to_string())?;
             emit(
                 cli.format,
