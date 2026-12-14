@@ -44,6 +44,56 @@ pub fn contains_secret(text: &str) -> bool {
     contains_password_assignment(&lower)
 }
 
+/// Returns true when any persisted free-text field of `record` contains a
+/// secret-like pattern.
+///
+/// Scanned (the full persisted string surface): `title`, `body`, `project`,
+/// every entry of `tags` / `sources` / `issues` / `prs` / `commits`, the
+/// top-level `method`, and `verification.method` / `verification.verifier` /
+/// `verification.note` when present.
+///
+/// Not scanned (no free text): `id`, `kind`, `status`, timestamps,
+/// `schema_version`, `generation`, plus `related`, `evidence`, `supersedes`
+/// and `superseded_by`, which are validated record IDs (`validate_id`:
+/// `^[A-Z0-9][A-Z0-9_-]{1,63}$`) and therefore cannot carry the detector's
+/// markers outside the bare-uppercase `AKIA` prefix (which `validate_id`
+/// permits but which alone is not persisted secret content and is still
+/// gated by ID validity, not free-text scanning).
+///
+/// Callers must map a `true` result to an error naming only the record ID,
+/// never echoing the matched content (spec §10).
+pub fn record_contains_secret(record: &crate::model::Record) -> bool {
+    if contains_secret(&record.title)
+        || contains_secret(&record.body)
+        || contains_secret(&record.project)
+    {
+        return true;
+    }
+    if record.tags.iter().any(|s| contains_secret(s))
+        || record.sources.iter().any(|s| contains_secret(s))
+        || record.issues.iter().any(|s| contains_secret(s))
+        || record.prs.iter().any(|s| contains_secret(s))
+        || record.commits.iter().any(|s| contains_secret(s))
+    {
+        return true;
+    }
+    if record.method.as_deref().is_some_and(contains_secret) {
+        return true;
+    }
+    if let Some(verification) = &record.verification {
+        if contains_secret(&verification.method)
+            || verification
+                .verifier
+                .as_deref()
+                .is_some_and(contains_secret)
+            || verification.note.as_deref().is_some_and(contains_secret)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Detects `password = ...` / `password: ...` assignments (input pre-lowercased).
 fn contains_password_assignment(lower: &str) -> bool {
     let mut rest = lower;
