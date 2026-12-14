@@ -256,6 +256,11 @@ enum Cmd {
         input: Option<PathBuf>,
         #[arg(long)]
         allow_secrets: bool,
+        /// Preserve `verified` status on import. ONLY for restoring your
+        /// own backups; never use for foreign payloads (untrusted imports
+        /// demote `verified` to `unverified`).
+        #[arg(long)]
+        trust_verified: bool,
     },
 }
 
@@ -621,6 +626,7 @@ fn run(cli: &Cli) -> Result<i32, String> {
         Cmd::Import {
             input,
             allow_secrets,
+            trust_verified,
         } => {
             let store = open_store(&cli.root)?;
             let payload = match input {
@@ -628,7 +634,7 @@ fn run(cli: &Cli) -> Result<i32, String> {
                 None => read_stdin()?,
             };
             let report = store
-                .import_json(&payload, *allow_secrets)
+                .import_json(&payload, *allow_secrets, *trust_verified)
                 .map_err(|err| err.to_string())?;
             let value = serde_json::json!({
                 "imported": report.imported,

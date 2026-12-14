@@ -257,12 +257,10 @@ fn verify_success_and_frozen_update() {
         .unwrap_err();
     assert!(matches!(err, kb_store::StoreError::ReadOnlyStatus(_, _)));
 
-    // Verified cannot move to invalidated directly.
-    let err = store.invalidate("KB-001", None, None, false).unwrap_err();
-    assert!(matches!(
-        err,
-        kb_store::StoreError::InvalidTransition { .. }
-    ));
+    // Verified records can now be revoked (verified -> invalidated); the
+    // body stays frozen and revocation preserves the verification provenance.
+    let revoked = store.invalidate("KB-001", None, None, false).unwrap();
+    assert_eq!(revoked.status, Status::Invalidated);
 }
 
 #[test]
@@ -505,13 +503,13 @@ fn export_import_roundtrip() {
     let payload = store.export_json().unwrap();
 
     let (_root2, store2) = init_store("import");
-    let report = store2.import_json(&payload, false).unwrap();
+    let report = store2.import_json(&payload, false, false).unwrap();
     assert!(report.is_ok());
     assert_eq!(report.imported, 2);
     assert_eq!(store2.get("KB-001").unwrap().title, "Title KB-001");
 
     // Re-importing the same payload reports duplicates.
-    let report = store2.import_json(&payload, false).unwrap();
+    let report = store2.import_json(&payload, false, false).unwrap();
     assert!(!report.is_ok());
     assert_eq!(report.imported, 0);
     assert_eq!(report.errors.len(), 2);
@@ -652,7 +650,7 @@ fn import_enforces_promotion_invariants() {
     second["status"] = serde_json::Value::String("superseded".to_string());
     let payload = serde_json::to_string(&vec![records[0].clone(), second]).unwrap();
     let (_root2, store2) = init_store("import-gates-2");
-    let report = store2.import_json(&payload, false).unwrap();
+    let report = store2.import_json(&payload, false, false).unwrap();
     assert_eq!(report.imported, 0, "{report:?}");
     assert_eq!(report.errors.len(), 2, "{report:?}");
 }
@@ -688,4 +686,286 @@ fn self_claim_normalization_has_no_trivial_bypass() {
             "method '{method}' was not refused"
         );
     }
+}
+
+#[test]
+fn import_demotes_verified_unless_trusted() {
+    // KB-R02: a normal import is never a promotion path.
+    let (_root, store) = init_store("import-demote-src");
+    store.add(new_record("KB-001"), false).unwrap();
+    store.add(new_record("KB-EV"), false).unwrap();
+    store
+        .verify(
+            "KB-001",
+            VerifyRequest {
+                method: "hardware-manual".to_string(),
+                evidence: vec!["KB-EV".to_string()],
+                verifier: Some("tech-writer".to_string()),
+                note: Some("checked against rev C".to_string()),
+                if_generation: None,
+                allow_secrets: false,
+            },
+        )
+        .unwrap();
+    store
+        .dispute("KB-EV", Some("conflicting errata".to_string()), None, false)
+        .unwrap();
+    store.add(new_record("KB-OLD"), false).unwrap();
+    store.add(new_record("KB-NEW"), false).unwrap();
+    store.supersede("KB-OLD", "KB-NEW", None).unwrap();
+    let payload = store.export_json().unwrap();
+
+    // Untrusted import: `verified` is demoted, reference data is kept, and
+    // bookkeeping is reset; disputed / superseded import as-is.
+    let (_root2, store2) = init_store("import-demote");
+    let report = store2.import_json(&payload, false, false).unwrap();
+    assert!(report.is_ok(), "{report:?}");
+    let demoted = store2.get("KB-001").unwrap();
+    assert_eq!(demoted.status, Status::Unverified);
+    assert_eq!(demoted.generation, 0);
+    assert_eq!(demoted.method.as_deref(), Some("hardware-manual"));
+    assert_eq!(demoted.evidence, vec!["KB-EV".to_string()]);
+    let provenance = demoted.verification.expect("reference data is kept");
+    assert_eq!(provenance.method, "hardware-manual");
+    assert_eq!(provenance.verifier.as_deref(), Some("tech-writer"));
+    assert_eq!(provenance.note.as_deref(), Some("checked against rev C"));
+    assert_eq!(store2.get("KB-EV").unwrap().status, Status::Disputed);
+    let old = store2.get("KB-OLD").unwrap();
+    assert_eq!(old.status, Status::Superseded);
+    assert_eq!(old.superseded_by.as_deref(), Some("KB-NEW"));
+    assert!(store2.validate().unwrap().is_ok());
+
+    // Trusted restore (own backups only): `verified` is preserved.
+    let (_root3, store3) = init_store("import-trusted");
+    let report = store3.import_json(&payload, false, true).unwrap();
+    assert!(report.is_ok(), "{report:?}");
+    let restored = store3.get("KB-001").unwrap();
+    assert_eq!(restored.status, Status::Verified);
+    assert_eq!(restored.generation, 0);
+    assert_eq!(restored.method.as_deref(), Some("hardware-manual"));
+}
+
+#[test]
+fn verify_rejects_revoked_evidence() {
+    // KB-R05: evidence is read through the canonical path and revoked
+    // records cannot ground a current verification.
+    let (root, store) = init_store("verify-revoked-ev");
+    store.add(new_record("KB-TARGET"), false).unwrap();
+    store.add(new_record("KB-GOOD"), false).unwrap();
+    store.add(new_record("KB-BAD-INV"), false).unwrap();
+    store.add(new_record("KB-BAD-SUP"), false).unwrap();
+    store.add(new_record("KB-NEXT"), false).unwrap();
+    store.add(new_record("KB-T2"), false).unwrap();
+
+    // Unverified evidence stays allowed (no verified-only circularity).
+    let verified = store
+        .verify(
+            "KB-TARGET",
+            VerifyRequest {
+                method: "lab-notebook".to_string(),
+                evidence: vec!["KB-GOOD".to_string()],
+                verifier: None,
+                note: None,
+                if_generation: None,
+                allow_secrets: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(verified.status, Status::Verified);
+
+    // Invalidated evidence is refused as current grounds.
+    store
+        .invalidate("KB-BAD-INV", Some("retracted".to_string()), None, false)
+        .unwrap();
+    let err = store
+        .verify(
+            "KB-T2",
+            VerifyRequest {
+                method: "lab-notebook".to_string(),
+                evidence: vec!["KB-BAD-INV".to_string()],
+                verifier: None,
+                note: None,
+                if_generation: None,
+                allow_secrets: false,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, kb_store::StoreError::RevokedEvidence(_)),
+        "{err:?}"
+    );
+
+    // Superseded evidence is refused as current grounds.
+    store.supersede("KB-BAD-SUP", "KB-NEXT", None).unwrap();
+    let err = store
+        .verify(
+            "KB-T2",
+            VerifyRequest {
+                method: "lab-notebook".to_string(),
+                evidence: vec!["KB-BAD-SUP".to_string()],
+                verifier: None,
+                note: None,
+                if_generation: None,
+                allow_secrets: false,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, kb_store::StoreError::RevokedEvidence(_)),
+        "{err:?}"
+    );
+
+    // Unparseable evidence is refused (read, not just existence-checked).
+    fs::write(
+        root.join(".kb/knowledge/KB-GOOD.md"),
+        "definitely not front-matter",
+    )
+    .unwrap();
+    let err = store
+        .verify(
+            "KB-T2",
+            VerifyRequest {
+                method: "lab-notebook".to_string(),
+                evidence: vec!["KB-GOOD".to_string()],
+                verifier: None,
+                note: None,
+                if_generation: None,
+                allow_secrets: false,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, kb_store::StoreError::UnknownEvidence(_)),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn verified_revocation_preserves_provenance() {
+    // KB-R06: verified -> disputed / invalidated keeps the verification
+    // method/verifier and only sets the note/reason; the body stays frozen.
+    let (_root, store) = init_store("revoke");
+    store.add(new_record("KB-001"), false).unwrap();
+    store.add(new_record("KB-EV"), false).unwrap();
+    store
+        .verify(
+            "KB-001",
+            VerifyRequest {
+                method: "hardware-manual".to_string(),
+                evidence: vec!["KB-EV".to_string()],
+                verifier: Some("tech-writer".to_string()),
+                note: Some("rev C".to_string()),
+                if_generation: None,
+                allow_secrets: false,
+            },
+        )
+        .unwrap();
+
+    let disputed = store
+        .dispute(
+            "KB-001",
+            Some("conflicting errata".to_string()),
+            None,
+            false,
+        )
+        .unwrap();
+    assert_eq!(disputed.status, Status::Disputed);
+    let provenance = disputed.verification.expect("provenance is kept");
+    assert_eq!(provenance.method, "hardware-manual");
+    assert_eq!(provenance.verifier.as_deref(), Some("tech-writer"));
+    assert_eq!(provenance.note.as_deref(), Some("conflicting errata"));
+
+    let invalid = store
+        .invalidate("KB-001", Some("errata confirmed".to_string()), None, false)
+        .unwrap();
+    assert_eq!(invalid.status, Status::Invalidated);
+    let provenance = invalid.verification.expect("provenance is kept");
+    assert_eq!(provenance.method, "hardware-manual");
+    assert_eq!(provenance.verifier.as_deref(), Some("tech-writer"));
+    assert_eq!(provenance.note.as_deref(), Some("errata confirmed"));
+
+    // The body stays frozen through revocation.
+    let err = store
+        .update(
+            "KB-001",
+            UpdateRequest {
+                title: Some("edit after revoke".to_string()),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::ReadOnlyStatus(_, _)));
+
+    // Direct verified -> invalidated preserves provenance too.
+    store.add(new_record("KB-002"), false).unwrap();
+    store
+        .verify(
+            "KB-002",
+            VerifyRequest {
+                method: "hardware-manual".to_string(),
+                evidence: vec!["KB-EV".to_string()],
+                verifier: Some("tech-writer".to_string()),
+                note: None,
+                if_generation: None,
+                allow_secrets: false,
+            },
+        )
+        .unwrap();
+    let invalid = store
+        .invalidate("KB-002", Some("bad batch".to_string()), None, false)
+        .unwrap();
+    assert_eq!(invalid.status, Status::Invalidated);
+    let provenance = invalid.verification.expect("provenance is kept");
+    assert_eq!(provenance.method, "hardware-manual");
+    assert_eq!(provenance.verifier.as_deref(), Some("tech-writer"));
+    assert_eq!(provenance.note.as_deref(), Some("bad batch"));
+}
+
+#[test]
+fn validate_flags_verified_citing_revoked_evidence() {
+    // KB-R05/KB-R06 follow-through: a verified record whose evidence is
+    // later revoked must fail validation.
+    let (_root, store) = init_store("validate-revoked");
+    store.add(new_record("KB-MAIN"), false).unwrap();
+    store.add(new_record("KB-EV1"), false).unwrap();
+    store.add(new_record("KB-EV2"), false).unwrap();
+    store.add(new_record("KB-NEXT"), false).unwrap();
+    store
+        .verify(
+            "KB-MAIN",
+            VerifyRequest {
+                method: "audit-log".to_string(),
+                evidence: vec!["KB-EV1".to_string(), "KB-EV2".to_string()],
+                verifier: None,
+                note: None,
+                if_generation: None,
+                allow_secrets: false,
+            },
+        )
+        .unwrap();
+    assert!(store.validate().unwrap().is_ok());
+
+    store
+        .invalidate("KB-EV1", Some("retracted".to_string()), None, false)
+        .unwrap();
+    let report = store.validate().unwrap();
+    assert!(!report.is_ok(), "{report:?}");
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("KB-MAIN") && e.contains("KB-EV1") && e.contains("revoked")),
+        "{report:?}"
+    );
+
+    store.supersede("KB-EV2", "KB-NEXT", None).unwrap();
+    let report = store.validate().unwrap();
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("KB-MAIN") && e.contains("KB-EV2") && e.contains("revoked")),
+        "{report:?}"
+    );
 }

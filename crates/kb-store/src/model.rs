@@ -77,6 +77,9 @@ impl Status {
 /// Allowed verification transitions (spec: verification only, MVP):
 /// - `unverified -> verified | disputed | invalidated`
 /// - `disputed -> verified | invalidated`
+/// - `verified -> disputed | invalidated` (revocation; content stays frozen
+///   via [`is_content_frozen`], and revocation preserves any pre-existing
+///   verification method/verifier, setting only the note/reason)
 /// - any live (`unverified` | `verified` | `disputed`) `-> superseded`
 ///   (`superseded_by` required; enforced by the store).
 /// - Terminal states (`superseded`, `invalidated`) have no outgoing edges.
@@ -95,7 +98,9 @@ pub fn can_transition(from: Status, to: Status) -> bool {
         | (Status::Unverified, Status::Disputed)
         | (Status::Unverified, Status::Invalidated)
         | (Status::Disputed, Status::Verified)
-        | (Status::Disputed, Status::Invalidated) => true,
+        | (Status::Disputed, Status::Invalidated)
+        | (Status::Verified, Status::Disputed)
+        | (Status::Verified, Status::Invalidated) => true,
         _ => false,
     }
 }
@@ -429,8 +434,8 @@ mod tests {
         assert!(can_transition(Disputed, Superseded));
         assert!(can_transition(Verified, Superseded));
         assert!(!can_transition(Verified, Verified));
-        assert!(!can_transition(Verified, Invalidated));
-        assert!(!can_transition(Verified, Disputed));
+        assert!(can_transition(Verified, Disputed));
+        assert!(can_transition(Verified, Invalidated));
         assert!(!can_transition(Verified, Unverified));
         assert!(!can_transition(Superseded, Verified));
         assert!(!can_transition(Invalidated, Verified));

@@ -390,9 +390,18 @@ impl Store {
             }
             validate_id(evidence_id)
                 .map_err(|_| StoreError::UnknownEvidence(evidence_id.clone()))?;
+            // Read each evidence record through the canonical path: this
+            // enforces a valid ID, an in-bounds location, successful parse,
+            // schema validity, and the filename-ID match (KB-R05).
             let evidence_path = self.record_path(evidence_id)?;
-            if !evidence_path.exists() {
-                return Err(StoreError::UnknownEvidence(evidence_id.clone()));
+            let evidence = self
+                .read_record(&evidence_path, Some(evidence_id))
+                .map_err(|_| StoreError::UnknownEvidence(evidence_id.clone()))?;
+            // Revoked records cannot ground a current verification, while
+            // unverified (and disputed) evidence stays allowed: promotion
+            // must not become a verified-only circularity.
+            if matches!(evidence.status, Status::Invalidated | Status::Superseded) {
+                return Err(StoreError::RevokedEvidence(evidence_id.clone()));
             }
         }
         self.transition_unlocked(&mut record, Status::Verified, req.if_generation)?;
@@ -430,13 +439,23 @@ impl Store {
         let path = self.record_path(id)?;
         let mut record = self.read_record(&path, Some(id))?;
         self.transition_unlocked(&mut record, Status::Disputed, if_generation)?;
-        if note.is_some() {
-            record.verification = Some(Verification {
-                method: "dispute".to_string(),
-                verifier: None,
-                verified_at: Some(now_rfc3339()),
-                note,
-            });
+        // Revocation preserves any pre-existing verification provenance
+        // (method / verifier); only the dispute note is set (KB-R06).
+        if let Some(note) = note {
+            match record.verification.take() {
+                Some(mut existing) => {
+                    existing.note = Some(note);
+                    record.verification = Some(existing);
+                }
+                None => {
+                    record.verification = Some(Verification {
+                        method: "dispute".to_string(),
+                        verifier: None,
+                        verified_at: Some(now_rfc3339()),
+                        note: Some(note),
+                    });
+                }
+            }
         }
         self.write_record_unlocked(&record)?;
         Ok(record)
@@ -463,12 +482,23 @@ impl Store {
         let path = self.record_path(id)?;
         let mut record = self.read_record(&path, Some(id))?;
         self.transition_unlocked(&mut record, Status::Invalidated, if_generation)?;
-        record.verification = Some(Verification {
-            method: "invalidate".to_string(),
-            verifier: None,
-            verified_at: Some(now_rfc3339()),
-            note: reason,
-        });
+        // Revocation preserves any pre-existing verification provenance
+        // (method / verifier); only the invalidation reason is recorded as
+        // the note (KB-R06).
+        match record.verification.take() {
+            Some(mut existing) => {
+                existing.note = reason;
+                record.verification = Some(existing);
+            }
+            None => {
+                record.verification = Some(Verification {
+                    method: "invalidate".to_string(),
+                    verifier: None,
+                    verified_at: Some(now_rfc3339()),
+                    note: reason,
+                });
+            }
+        }
         self.write_record_unlocked(&record)?;
         Ok(record)
     }
@@ -557,11 +587,28 @@ impl Store {
         report.checked = ids.len() + report.errors.len();
         for record in ids.values() {
             for evidence_id in &record.evidence {
-                if !ids.contains_key(evidence_id) {
-                    report.errors.push(format!(
+                match ids.get(evidence_id) {
+                    None => report.errors.push(format!(
                         "record '{}' cites missing evidence id '{evidence_id}'",
                         record.id
-                    ));
+                    )),
+                    // A verified record must not rest on revoked grounds: an
+                    // invalidated or superseded evidence record cannot support
+                    // a current verification (KB-R05).
+                    Some(target)
+                        if record.status == Status::Verified
+                            && matches!(
+                                target.status,
+                                Status::Invalidated | Status::Superseded
+                            ) =>
+                    {
+                        report.errors.push(format!(
+                            "verified record '{}' cites revoked evidence id '{evidence_id}' (status {})",
+                            record.id,
+                            target.status.as_str()
+                        ));
+                    }
+                    Some(_) => {}
                 }
             }
             if let Some(target) = &record.superseded_by {
@@ -601,10 +648,17 @@ impl Store {
 
     /// Import records exported with [`Store::export_json`]. Continues past
     /// per-record failures and reports them; duplicate IDs are errors.
+    ///
+    /// Import is never a promotion path: external `verified` records are
+    /// demoted to `unverified` (keeping method / evidence / verifier / note
+    /// as external reference data) unless `trust_verified` is set, which is
+    /// reserved for restoring your own backups. Bookkeeping the importer
+    /// must not forge (`generation`) is still reset to 0.
     pub fn import_json(
         &self,
         payload: &str,
         allow_secrets: bool,
+        trust_verified: bool,
     ) -> Result<ImportReport, StoreError> {
         let records: Vec<Record> = serde_json::from_str(payload)?;
         let _lock = LockGuard::acquire(&self.kb_dir())?;
@@ -625,6 +679,13 @@ impl Store {
                     .errors
                     .push(format!("record '{label}': duplicate id"));
                 continue;
+            }
+            // Import is never a promotion path: demote external `verified`
+            // records to `unverified`, keeping method / evidence / verifier
+            // / note as external reference data (KB-R02). The explicit
+            // `trust_verified` opt-in (own backups only) preserves `verified`.
+            if !trust_verified && record.status == Status::Verified {
+                record.status = Status::Unverified;
             }
             // Normalize bookkeeping the importer must not forge.
             if record.schema_version != CURRENT_SCHEMA_VERSION {
