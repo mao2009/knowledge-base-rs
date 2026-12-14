@@ -51,13 +51,31 @@ fn codes(
     qa: &[(&str, &str)],
     answers: &[(&str, &str)],
 ) -> BTreeSet<String> {
+    full_report(tag, entries, qa, answers)
+        .diagnostics
+        .iter()
+        .map(|d| d.rule.clone())
+        .collect()
+}
+
+fn full_report(
+    tag: &str,
+    entries: &[(&str, &str)],
+    qa: &[(&str, &str)],
+    answers: &[(&str, &str)],
+) -> kb_core::ValidationReport {
     let dir = setup(tag, entries, qa, answers);
     let kb = KnowledgeBase::load(&dir).unwrap();
     let contract = KnowledgeContract::load(&dir.join("knowledge-contract.toml")).unwrap();
     let report = kb_core::validate::validate(&kb, &contract);
     std::fs::remove_dir_all(&dir).ok();
-    report.diagnostics.iter().map(|d| d.rule.clone()).collect()
+    report
 }
+
+const QA_ONE: &str = "id: QA-1\nquestion: q?\nrequired_evidence: [RULE-1]\nrequired_concepts: []\nallow_speculation: false\n";
+
+const ANSWER_ONE: &str =
+    "qa_id: QA-1\nevidence_cited: [RULE-1]\nclaims_confirmed: false\nnote: ok\n";
 
 fn good_spec(id: &str) -> String {
     format!(
@@ -260,6 +278,81 @@ fn kb013_certainty_on_retired_evidence() {
         )],
     );
     assert!(c.contains("KB013"), "{c:?}");
+}
+
+#[test]
+fn kb009_qa_without_any_answer_is_error() {
+    // A QA case with zero recorded answers must fail (exit 1), not pass
+    // silently: otherwise the regression contract guards nothing.
+    let r = full_report("kb009noans", &[("r.md", RULE)], &[("q.yaml", QA_ONE)], &[]);
+    assert!(!r.passed, "uncovered QA must fail validation");
+    assert!(
+        r.diagnostics.iter().any(|d| d.rule == "KB009"
+            && d.severity == kb_core::Severity::Error
+            && d.message.contains("no recorded answer")),
+        "expected KB009 no-recorded-answer error, got {:?}",
+        r.diagnostics
+    );
+}
+
+#[test]
+fn kb009_partial_coverage_reports_only_uncovered_case() {
+    // Two QA cases, answer only for QA-1: QA-2 must fail, QA-1 must not.
+    let r = full_report(
+        "kb009partial",
+        &[("r.md", RULE)],
+        &[
+            ("q1.yaml", QA_ONE),
+            (
+                "q2.yaml",
+                "id: QA-2\nquestion: q2?\nrequired_evidence: [RULE-1]\nrequired_concepts: []\nallow_speculation: false\n",
+            ),
+        ],
+        &[("a1.yaml", ANSWER_ONE)],
+    );
+    assert!(!r.passed);
+    assert!(
+        r.diagnostics
+            .iter()
+            .any(|d| d.rule == "KB009" && d.entry == "QA-2"),
+        "expected KB009 for QA-2, got {:?}",
+        r.diagnostics
+    );
+    assert!(
+        !r.diagnostics.iter().any(|d| d.rule == "KB009"
+            && d.entry == "QA-1"
+            && d.message.contains("no recorded answer")),
+        "covered QA-1 must not be flagged, got {:?}",
+        r.diagnostics
+    );
+}
+
+#[test]
+fn duplicate_answers_are_each_checked_independently() {
+    // Two valid answers for one QA case: no diagnostics (duplicates are
+    // sane only because every answer is checked on its own).
+    let c = codes(
+        "dupok",
+        &[("r.md", RULE)],
+        &[("q.yaml", QA_ONE)],
+        &[("a1.yaml", ANSWER_ONE), ("a2.yaml", ANSWER_ONE)],
+    );
+    assert!(c.is_empty(), "{c:?}");
+
+    // One good + one omitting required evidence: the bad duplicate fails.
+    let c = codes(
+        "dupbad",
+        &[("r.md", RULE)],
+        &[("q.yaml", QA_ONE)],
+        &[
+            ("a1.yaml", ANSWER_ONE),
+            (
+                "a2.yaml",
+                "qa_id: QA-1\nevidence_cited: []\nclaims_confirmed: false\nnote: bad\n",
+            ),
+        ],
+    );
+    assert!(c.contains("KB009"), "{c:?}");
 }
 
 #[test]

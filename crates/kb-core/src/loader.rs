@@ -25,6 +25,11 @@ pub enum LoadError {
         #[source]
         source: std::io::Error,
     },
+    /// A file that is refused without being read: symlinks (never followed)
+    /// or files larger than [`MAX_FILE_BYTES`]. Reported as a diagnostic
+    /// (fail closed), never silently skipped.
+    #[error("refused {path}: {reason}")]
+    Rejected { path: String, reason: String },
     #[error("directory walk failed at {path} (fail closed: unreadable files are reported, never skipped)")]
     Walk { path: String },
     #[error("entry {path}: {source}")]
@@ -40,6 +45,10 @@ pub enum LoadError {
         source: serde_yaml::Error,
     },
 }
+
+/// Per-file read cap: absurdly large files are refused as load errors
+/// (fail closed) instead of being read into memory.
+pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Default)]
 pub struct KnowledgeBase {
@@ -78,22 +87,63 @@ impl KnowledgeBase {
 }
 
 fn read_file(path: &Path) -> Result<String, LoadError> {
+    // `symlink_metadata` (not `metadata`/`is_file`, which follow links)
+    // inspects the link itself so a symlink can never slip through.
+    let meta = std::fs::symlink_metadata(path).map_err(|e| LoadError::Io {
+        path: path.display().to_string(),
+        source: e,
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(LoadError::Rejected {
+            path: path.display().to_string(),
+            reason: "symlink entries are refused (fail closed: links are never followed)"
+                .to_string(),
+        });
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(LoadError::Rejected {
+            path: path.display().to_string(),
+            reason: format!(
+                "file size {} bytes exceeds cap of {MAX_FILE_BYTES} bytes",
+                meta.len()
+            ),
+        });
+    }
     std::fs::read_to_string(path).map_err(|e| LoadError::Io {
         path: path.display().to_string(),
         source: e,
     })
 }
 
-fn load_entries(dir: &Path, errors: &mut Vec<LoadError>) -> Result<Vec<KnowledgeEntry>, LoadError> {
-    let mut out = Vec::new();
-    if !dir.exists() {
-        return Ok(out);
-    }
+/// Fail-closed candidate collection: symlinks are refused as load errors
+/// (WalkDir never follows them, so without this they would be silently
+/// skipped); only regular files with the wanted extension are returned.
+fn collect_files(dir: &Path, ext: &str, errors: &mut Vec<LoadError>) -> Vec<walkdir::DirEntry> {
     let mut files = Vec::new();
+    if !dir.exists() {
+        return files;
+    }
     for entry in WalkDir::new(dir) {
         match entry {
             Ok(e) => {
-                if e.file_type().is_file() && e.path().extension().is_some_and(|x| x == "md") {
+                if !e.path().extension().is_some_and(|x| x == ext) {
+                    continue;
+                }
+                // `symlink_metadata` (not `is_file`, which follows links)
+                // detects the link itself; `file_type` is checked too since
+                // WalkDir reports the entry without following links.
+                let is_link = e.file_type().is_symlink()
+                    || std::fs::symlink_metadata(e.path())
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false);
+                if is_link {
+                    errors.push(LoadError::Rejected {
+                        path: e.path().display().to_string(),
+                        reason:
+                            "symlink entries are refused (fail closed: links are never followed)"
+                                .to_string(),
+                    });
+                } else if e.file_type().is_file() {
                     files.push(e);
                 }
             }
@@ -106,9 +156,30 @@ fn load_entries(dir: &Path, errors: &mut Vec<LoadError>) -> Result<Vec<Knowledge
         }
     }
     files.sort_by_key(|e| e.path().to_path_buf());
-    for f in files {
+    files
+}
+
+/// Read a candidate file, routing refusal errors (symlink/size) into the
+/// diagnostics bucket. Genuine I/O failures keep the previous fatal
+/// behaviour and abort the load.
+fn read_candidate(path: &Path, errors: &mut Vec<LoadError>) -> Result<Option<String>, LoadError> {
+    match read_file(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(LoadError::Rejected { path, reason }) => {
+            errors.push(LoadError::Rejected { path, reason });
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn load_entries(dir: &Path, errors: &mut Vec<LoadError>) -> Result<Vec<KnowledgeEntry>, LoadError> {
+    let mut out = Vec::new();
+    for f in collect_files(dir, "md", errors) {
         let path = f.path();
-        let text = read_file(path)?;
+        let Some(text) = read_candidate(path, errors)? else {
+            continue;
+        };
         match KnowledgeEntry::parse(&path.display().to_string(), &text) {
             Ok(e) => out.push(e),
             Err(source) => errors.push(LoadError::Entry {
@@ -125,29 +196,11 @@ where
     T: serde::de::DeserializeOwned,
 {
     let mut out = Vec::new();
-    if !dir.exists() {
-        return Ok(out);
-    }
-    let mut files = Vec::new();
-    for entry in WalkDir::new(dir) {
-        match entry {
-            Ok(e) => {
-                if e.file_type().is_file() && e.path().extension().is_some_and(|x| x == ext) {
-                    files.push(e);
-                }
-            }
-            Err(e) => errors.push(LoadError::Walk {
-                path: e
-                    .path()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| dir.display().to_string()),
-            }),
-        }
-    }
-    files.sort_by_key(|e| e.path().to_path_buf());
-    for f in files {
+    for f in collect_files(dir, ext, errors) {
         let path = f.path();
-        let text = read_file(path)?;
+        let Some(text) = read_candidate(path, errors)? else {
+            continue;
+        };
         match serde_yaml::from_str::<T>(&text) {
             Ok(v) => out.push(v),
             Err(source) => errors.push(LoadError::Yaml {
