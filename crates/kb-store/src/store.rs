@@ -24,7 +24,7 @@ use crate::model::{
     Verification, CURRENT_SCHEMA_VERSION,
 };
 use crate::search::{self, SearchHit, SearchQuery};
-use crate::secrets::contains_secret;
+use crate::secrets::record_contains_secret;
 use crate::{now_rfc3339, now_secs};
 
 /// Maximum Markdown body size (256 KiB).
@@ -358,6 +358,7 @@ impl Store {
     /// Promote a record to `verified`. Requires a real method plus at least
     /// one existing evidence ID; self-claims and self-evidence are refused.
     pub fn verify(&self, id: &str, req: VerifyRequest) -> Result<Record, StoreError> {
+        let allow_secrets = req.allow_secrets;
         let method = req.method.trim().to_string();
         if method.is_empty() {
             return Err(StoreError::MissingMethod);
@@ -365,18 +366,6 @@ impl Store {
         reject_self_claim(&method)?;
         if req.evidence.is_empty() {
             return Err(StoreError::MissingEvidence);
-        }
-        if !req.allow_secrets {
-            let scanned = format!(
-                "{method}\n{}\n{}",
-                req.verifier.clone().unwrap_or_default(),
-                req.note.clone().unwrap_or_default()
-            );
-            if contains_secret(&scanned) {
-                return Err(StoreError::SecretDetected(format!(
-                    "verify note for '{id}'"
-                )));
-            }
         }
         let _lock = LockGuard::acquire(&self.kb_dir())?;
         let path = self.record_path(id)?;
@@ -414,6 +403,7 @@ impl Store {
             verified_at: Some(now),
             note: req.note,
         });
+        self.check_record_writable(&record, allow_secrets)?;
         self.write_record_unlocked(&record)?;
         Ok(record)
     }
@@ -426,15 +416,6 @@ impl Store {
         if_generation: Option<u64>,
         allow_secrets: bool,
     ) -> Result<Record, StoreError> {
-        if !allow_secrets {
-            if let Some(n) = &note {
-                if contains_secret(n) {
-                    return Err(StoreError::SecretDetected(format!(
-                        "dispute note for '{id}'"
-                    )));
-                }
-            }
-        }
         let _lock = LockGuard::acquire(&self.kb_dir())?;
         let path = self.record_path(id)?;
         let mut record = self.read_record(&path, Some(id))?;
@@ -457,6 +438,7 @@ impl Store {
                 }
             }
         }
+        self.check_record_writable(&record, allow_secrets)?;
         self.write_record_unlocked(&record)?;
         Ok(record)
     }
@@ -469,15 +451,6 @@ impl Store {
         if_generation: Option<u64>,
         allow_secrets: bool,
     ) -> Result<Record, StoreError> {
-        if !allow_secrets {
-            if let Some(r) = &reason {
-                if contains_secret(r) {
-                    return Err(StoreError::SecretDetected(format!(
-                        "invalidate reason for '{id}'"
-                    )));
-                }
-            }
-        }
         let _lock = LockGuard::acquire(&self.kb_dir())?;
         let path = self.record_path(id)?;
         let mut record = self.read_record(&path, Some(id))?;
@@ -499,6 +472,7 @@ impl Store {
                 });
             }
         }
+        self.check_record_writable(&record, allow_secrets)?;
         self.write_record_unlocked(&record)?;
         Ok(record)
     }
@@ -778,6 +752,12 @@ impl Store {
     }
 
     /// Enforce size limits and secret refusal before a write.
+    ///
+    /// Secret scanning covers the record's full persisted string surface
+    /// (see [`record_contains_secret`]); ID-only cross-references
+    /// (`related` / `evidence` / `supersedes` / `superseded_by`) are
+    /// validated IDs, not free text, and are not scanned. Rejections name
+    /// only the record ID and never echo the matched content.
     fn check_record_writable(
         &self,
         record: &Record,
@@ -790,20 +770,11 @@ impl Store {
                 record.body.len()
             )));
         }
-        if !allow_secrets {
-            let scanned = format!(
-                "{}\n{}\n{}\n{}",
-                record.title,
-                record.body,
-                record.sources.join("\n"),
-                record.method.clone().unwrap_or_default()
-            );
-            if contains_secret(&scanned) {
-                return Err(StoreError::SecretDetected(format!(
-                    "record '{}'",
-                    record.id
-                )));
-            }
+        if !allow_secrets && record_contains_secret(record) {
+            return Err(StoreError::SecretDetected(format!(
+                "record '{}'",
+                record.id
+            )));
         }
         Ok(())
     }
