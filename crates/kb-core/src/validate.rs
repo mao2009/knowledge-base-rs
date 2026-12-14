@@ -156,6 +156,7 @@ fn load_error_path(e: &crate::loader::LoadError) -> String {
         crate::loader::LoadError::Walk { path } => path.clone(),
         crate::loader::LoadError::Entry { path, .. } => path.clone(),
         crate::loader::LoadError::Yaml { path, .. } => path.clone(),
+        crate::loader::LoadError::Rejected { path, .. } => path.clone(),
     }
 }
 
@@ -629,6 +630,23 @@ fn check_answers(
 ) {
     let qa_by_id: BTreeMap<&str, &QaCase> =
         kb.qa_cases.iter().map(|q| (q.id.as_str(), q)).collect();
+    // KB009: every QA case needs at least one recorded answer. An
+    // uncovered QA case would otherwise pass silently, so the regression
+    // contract would guard nothing. Duplicate answers for one QA case are
+    // fine: each answer is checked independently below, so an extra answer
+    // can only add diagnostics, never hide a violation.
+    let answered: BTreeSet<&str> = kb.answers.iter().map(|a| a.qa_id.as_str()).collect();
+    for q in &kb.qa_cases {
+        if !answered.contains(q.id.as_str()) {
+            out.push(Diagnostic::error(
+                "KB009",
+                "",
+                &q.id,
+                format!("QA '{}' has no recorded answer", q.id),
+                "Record an answer in answers/*.yaml covering every required_evidence id, or remove the QA case.",
+            ));
+        }
+    }
     for a in &kb.answers {
         let case = match qa_by_id.get(a.qa_id.as_str()) {
             Some(c) => *c,
