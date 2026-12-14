@@ -844,7 +844,10 @@ fn reject_self_claim(method: &str) -> Result<(), StoreError> {
     // Normalize away separators so trivial renames (selfclaim, SelfClaim,
     // self_report, self.claim, ...) cannot bypass the gate (KBINFRA-03).
     // P2: strip every non-alphanumeric char, not just a 3-char denylist.
-    let normalized: String = lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let normalized: String = lower
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
     let bare = matches!(normalized.as_str(), "self" | "ai");
     let phrased = normalized.contains("selfclaim") || normalized.contains("selfreport");
     if bare || phrased {

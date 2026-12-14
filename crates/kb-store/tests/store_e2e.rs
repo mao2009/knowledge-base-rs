@@ -145,7 +145,15 @@ fn verify_enforces_method_and_evidence() {
     assert!(matches!(err, kb_store::StoreError::MissingMethod));
 
     // Self-claim method.
-    for method in ["self", "self-claim", "AI self claim", "selfclaim", "SelfClaim", "self.claim", "self/claim"] {
+    for method in [
+        "self",
+        "self-claim",
+        "AI self claim",
+        "selfclaim",
+        "SelfClaim",
+        "self.claim",
+        "self/claim",
+    ] {
         let err = store
             .verify(
                 "KB-001",
