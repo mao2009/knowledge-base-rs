@@ -43,6 +43,10 @@ pub enum StoreError {
     /// `verify` citing an evidence ID that does not exist.
     #[error("evidence id '{0}' does not exist")]
     UnknownEvidence(String),
+    /// `verify` citing evidence that is revoked (`invalidated`/`superseded`):
+    /// revoked records cannot ground a current verification.
+    #[error("evidence id '{0}' is revoked and cannot ground verification")]
+    RevokedEvidence(String),
     /// Self-claim promotion refused (spec: AI self-report alone never verifies).
     #[error("self-claim promotion refused: {0}")]
     SelfClaim(String),

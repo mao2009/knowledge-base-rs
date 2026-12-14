@@ -134,13 +134,15 @@ fn t1_cli_lifecycle() {
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("KB-001"));
 
-    // dispute + invalidate on the second record
+    // dispute + invalidate on a record that grounds nothing (a verified
+    // record must not rest on revoked evidence)
+    add(&root, "KB-004", &[]);
     let disputed = must_ok(
         &root,
-        &["dispute", "KB-002", "--note", "conflicting manual"],
+        &["dispute", "KB-004", "--note", "conflicting manual"],
     );
     assert_eq!(disputed["status"], "disputed");
-    let invalid = must_ok(&root, &["invalidate", "KB-002", "--reason", "retracted"]);
+    let invalid = must_ok(&root, &["invalidate", "KB-004", "--reason", "retracted"]);
     assert_eq!(invalid["status"], "invalidated");
 
     // supersede: fresh record superseded by KB-001
@@ -157,7 +159,7 @@ fn t1_cli_lifecycle() {
     assert!(export_out.status.success());
     let payload = String::from_utf8(export_out.stdout).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
-    assert_eq!(parsed.as_array().unwrap().len(), 3);
+    assert_eq!(parsed.as_array().unwrap().len(), 4);
 
     let root2 = test_root("t1-import");
     must_ok(&root2, &["init"]);
@@ -167,14 +169,14 @@ fn t1_cli_lifecycle() {
         &root2,
         &["import", "--input", import_file.to_str().unwrap()],
     );
-    assert_eq!(report["imported"], 3);
+    assert_eq!(report["imported"], 4);
     let record = must_ok(&root2, &["get", "KB-001"]);
     assert_eq!(record["title"], "New title");
 
     // reindex rebuilds the snapshot
     fs::remove_file(root.join(".kb/index.json")).unwrap();
     let index = must_ok(&root, &["reindex"]);
-    assert_eq!(index["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(index["entries"].as_array().unwrap().len(), 4);
 }
 
 /// T2: stale `--if-generation` writes are refused.
@@ -226,9 +228,9 @@ fn t2_generation_conflict_is_refused() {
     );
 }
 
-/// T3: bad promotions are refused (bare self-claim, missing evidence,
-///
-/// verified records cannot be invalidated directly).
+/// T3: bad promotions are refused (bare self-claim, missing evidence).
+/// Verified records can be revoked (verified -> invalidated), preserving
+/// their verification provenance; their content stays frozen.
 #[test]
 fn t3_bad_promotion_is_refused() {
     let root = test_root("t3");
@@ -267,7 +269,8 @@ fn t3_bad_promotion_is_refused() {
     );
     assert!(err.contains("evidence") || err.contains("KB-999"), "{err}");
 
-    // Legit verify, then verified -> invalidated is an illegal edge.
+    // Legit verify, then verified -> invalidated revocation is allowed and
+    // preserves the verification provenance.
     must_ok(
         &root,
         &[
@@ -279,11 +282,9 @@ fn t3_bad_promotion_is_refused() {
             "KB-002",
         ],
     );
-    let err = must_fail(&root, &["invalidate", "KB-001", "--reason", "oops"]);
-    assert!(
-        err.contains("transition") || err.contains("invalid"),
-        "{err}"
-    );
+    let revoked = must_ok(&root, &["invalidate", "KB-001", "--reason", "oops"]);
+    assert_eq!(revoked["status"], "invalidated");
+    assert_eq!(revoked["verification"]["method"], "hardware-manual");
 
     // Verified content is frozen.
     let err = must_fail(&root, &["update", "KB-001", "--title", "edit after verify"]);
