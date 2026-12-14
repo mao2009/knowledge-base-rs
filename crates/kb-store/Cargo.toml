@@ -1,0 +1,14 @@
+[package]
+name = "kb-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Knowledge record model, atomic persistence, search and integrity for kb"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+walkdir.workspace = true
+thiserror.workspace = true

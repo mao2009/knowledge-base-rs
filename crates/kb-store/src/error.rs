@@ -1,0 +1,76 @@
+//! Stable error type for kb-store operations.
+
+use thiserror::Error;
+
+/// All errors produced by [`crate::Store`] and record parsing.
+#[derive(Debug, Error)]
+pub enum StoreError {
+    /// Record ID outside `^[A-Z0-9][A-Z0-9_-]{1,63}$` (also covers `..`/`/`).
+    #[error("invalid id '{0}': must match ^[A-Z0-9][A-Z0-9_-]{{1,63}}$")]
+    InvalidId(String),
+    /// Path outside the canonical store layout.
+    #[error("invalid path: {0}")]
+    InvalidPath(String),
+    /// `add` with an ID that already exists.
+    #[error("record '{0}' already exists")]
+    AlreadyExists(String),
+    /// Lookup of a missing record ID.
+    #[error("record '{0}' not found")]
+    NotFound(String),
+    /// `--if-generation` mismatch: last-writer-wins is refused.
+    #[error("generation conflict for '{id}': expected {expected}, found {actual}")]
+    GenerationConflict {
+        id: String,
+        expected: u64,
+        actual: u64,
+    },
+    /// State-machine violation.
+    #[error("invalid transition for '{id}': {from} -> {to}")]
+    InvalidTransition {
+        id: String,
+        from: String,
+        to: String,
+    },
+    /// Content edit refused on a frozen status; correct via a new entry.
+    #[error("record '{0}' is '{1}': content is frozen, correct via a new entry + related link")]
+    ReadOnlyStatus(String, String),
+    /// `verify` without a usable method.
+    #[error("verify requires a non-empty method")]
+    MissingMethod,
+    /// `verify` without evidence IDs.
+    #[error("verify requires at least one existing evidence id")]
+    MissingEvidence,
+    /// `verify` citing an evidence ID that does not exist.
+    #[error("evidence id '{0}' does not exist")]
+    UnknownEvidence(String),
+    /// Self-claim promotion refused (spec: AI self-report alone never verifies).
+    #[error("self-claim promotion refused: {0}")]
+    SelfClaim(String),
+    /// Unknown `schema_version`: fail closed (expected 1).
+    #[error("unknown schema_version {0}: fail-closed (expected 1)")]
+    UnknownSchema(u32),
+    /// Canonical file that cannot be parsed or fails integrity checks.
+    #[error("corrupt record file '{path}': {reason}")]
+    Corrupt { path: String, reason: String },
+    /// `.kb/index.json` that cannot be parsed or fails version checks.
+    #[error("corrupt index '{path}': {reason}")]
+    IndexCorrupt { path: String, reason: String },
+    /// Body (>256KiB) or whole-file (>1MiB) limit exceeded.
+    #[error("record too large: {0}")]
+    TooLarge(String),
+    /// Secret-like content without `allow_secrets`.
+    #[error("secret-like content detected in {0}: re-run with --allow-secrets to override")]
+    SecretDetected(String),
+    /// Lockfile held by a live writer.
+    #[error("store locked: {0}")]
+    Locked(String),
+    /// Filesystem failure.
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    /// Front-matter YAML failure (surfaced inside [`StoreError::Corrupt`]).
+    #[error("yaml error: {0}")]
+    Yaml(#[from] serde_yaml::Error),
+    /// JSON failure (index / export / import payloads).
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+}
