@@ -1142,3 +1142,60 @@ fn validate_flags_corrupt_and_missing_index() {
     assert_eq!(store.reindex().unwrap().len(), 1);
     assert!(store.validate().unwrap().is_ok());
 }
+
+#[test]
+fn id_reference_fields_reject_free_text() {
+    // P1: evidence/related accept only ID-shaped values on update and import.
+    let (_root, store) = init_store("id-refs");
+    store.add(new_record("KB-001"), false).unwrap();
+    let err = store
+        .update(
+            "KB-001",
+            UpdateRequest {
+                evidence: Some(vec!["ghp_deadbeef123".to_string()]),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::InvalidId(_)), "{err:?}");
+    let err = store
+        .update(
+            "KB-001",
+            UpdateRequest {
+                related: Some(vec!["not an id!".to_string()]),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::InvalidId(_)), "{err:?}");
+    // Well-formed IDs still pass.
+    store.add(new_record("KB-002"), false).unwrap();
+    let ok = store
+        .update(
+            "KB-001",
+            UpdateRequest {
+                evidence: Some(vec!["KB-002".to_string()]),
+                related: Some(vec!["KB-002".to_string()]),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(ok.evidence, vec!["KB-002".to_string()]);
+    // Import with non-ID references is rejected, not persisted.
+    let exported = store.export_json().unwrap();
+    let mut records: Vec<serde_json::Value> = serde_json::from_str(&exported).unwrap();
+    records[0]["related"] = serde_json::Value::Array(vec![serde_json::Value::String(
+        "ghp_deadbeef123".to_string(),
+    )]);
+    let (_root2, store2) = init_store("id-refs-2");
+    let report = store2
+        .import_json(&serde_json::to_string(&records).unwrap(), false, false)
+        .unwrap();
+    // KB-001 (forged related) is rejected; untouched KB-002 imports fine.
+    assert_eq!(report.imported, 1, "{report:?}");
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    assert!(report.errors[0].contains("invalid reference"), "{report:?}");
+}

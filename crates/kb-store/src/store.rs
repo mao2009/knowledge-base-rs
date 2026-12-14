@@ -337,9 +337,17 @@ impl Store {
             record.method = Some(method);
         }
         if let Some(evidence) = req.evidence {
+            // P1: ID-reference fields are ID-shaped by construction; validate
+            // so free text (or secrets) cannot be smuggled through them.
+            for e in &evidence {
+                validate_id(e).map_err(|_| StoreError::InvalidId(e.clone()))?;
+            }
             record.evidence = evidence;
         }
         if let Some(related) = req.related {
+            for r in &related {
+                validate_id(r).map_err(|_| StoreError::InvalidId(r.clone()))?;
+            }
             record.related = related;
         }
         if record.title.trim().is_empty() {
@@ -820,6 +828,20 @@ impl Store {
                 reason: "title must not be empty".to_string(),
             });
         }
+        // P1: reference fields must be ID-shaped on import as well; free
+        // text persisted here would bypass both validation and secret scan.
+        for field in record
+            .related
+            .iter()
+            .chain(record.evidence.iter())
+            .chain(record.supersedes.iter())
+            .chain(record.superseded_by.iter())
+        {
+            validate_id(field).map_err(|_| StoreError::Corrupt {
+                path: "<import>".to_string(),
+                reason: format!("record '{}' has invalid reference '{field}'", record.id),
+            })?;
+        }
         self.check_record_writable(record, allow_secrets)?;
         // Import is a trust boundary: foreign payloads must satisfy the same
         // promotion invariants as the verify/supersede gates (KBINFRA-02).
@@ -968,9 +990,10 @@ fn reject_self_claim(method: &str) -> Result<(), StoreError> {
     let bare = matches!(normalized.as_str(), "self" | "ai");
     let phrased = normalized.contains("selfclaim") || normalized.contains("selfreport");
     if bare || phrased {
-        return Err(StoreError::SelfClaim(format!(
-            "method '{method}' is a bare self-claim; cite an independent method"
-        )));
+        return Err(StoreError::SelfClaim(
+            // P2: never echo the supplied method: it may itself carry a secret.
+            "verification method is a bare self-claim; cite an independent method".to_string(),
+        ));
     }
     Ok(())
 }

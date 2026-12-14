@@ -2,6 +2,10 @@
 //!
 //! The lock is ADVISORY (KBINFRA-04): acquisition is check-then-create, not
 //! an atomic `O_EXCL` mutex, so two racing processes could both proceed.
+//! The same check-then-use window applies to the lockfile write itself: the
+//! symlink refusal check and the subsequent write are not atomic. The
+//! lockfile carries no secrets and `generation` remains the real guard
+//! against concurrent-write corruption.
 //! Mutual exclusion is best-effort; correctness under concurrency comes from
 //! atomic temp+rename writes plus the `generation` conflict check, which
 //! refuses stale read-modify-write cycles.
