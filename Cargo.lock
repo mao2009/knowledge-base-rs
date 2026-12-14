@@ -160,6 +160,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kb-mcp"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "kb-store",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "kb-store"
 version = "0.1.0"
 dependencies = [
