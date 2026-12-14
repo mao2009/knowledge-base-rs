@@ -9,7 +9,8 @@
 //! writes through a temp file + rename so readers never see a torn file.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -141,10 +142,18 @@ impl Store {
         let store = Self {
             root: root.as_ref().to_path_buf(),
         };
+        // Fail closed before creating anything: a symlinked `.kb` or
+        // `.kb/knowledge` would redirect all later writes outside the store.
+        store.check_dir_boundary()?;
         fs::create_dir_all(store.knowledge_dir())?;
+        // A symlinked index snapshot must not be followed/trusted either.
+        reject_symlink(&store.index_path())?;
         if !store.index_path().exists() {
             let index = Index::empty();
-            fs::write(store.index_path(), serde_json::to_string_pretty(&index)?)?;
+            atomic_write(
+                &store.index_path(),
+                serde_json::to_string_pretty(&index)?.as_bytes(),
+            )?;
         }
         Ok(store)
     }
@@ -154,6 +163,9 @@ impl Store {
         let store = Self {
             root: root.as_ref().to_path_buf(),
         };
+        // Symlink check first (`is_dir` follows links and would hide a
+        // symlinked layout); missing dirs still report "not a kb store".
+        store.check_dir_boundary()?;
         if !store.knowledge_dir().is_dir() {
             return Err(StoreError::InvalidPath(format!(
                 "not a kb store: {} is missing .kb/knowledge",
@@ -188,7 +200,22 @@ impl Store {
         self.kb_dir().join("lock")
     }
 
+    /// Fail closed when `.kb` or `.kb/knowledge` is a symlink.
+    ///
+    /// Called on open/init and before every scan so a store handle that
+    /// predates a symlink swap still refuses to operate. See
+    /// [`reject_symlink`] for the Windows junction limitation.
+    fn check_dir_boundary(&self) -> Result<(), StoreError> {
+        reject_symlink(&self.kb_dir())?;
+        reject_symlink(&self.knowledge_dir())?;
+        Ok(())
+    }
+
     /// Canonical path for an ID, validating it first.
+    ///
+    /// This is the sole constructor for canonical record paths: every
+    /// record read/write goes through here, so a validated ID can never
+    /// escape `<root>/.kb/knowledge/` (the ID charset excludes `.` and `/`).
     fn record_path(&self, id: &str) -> Result<PathBuf, StoreError> {
         validate_id(id)?;
         Ok(self.knowledge_dir().join(filename_for(id)))
@@ -481,7 +508,10 @@ impl Store {
 
     /// Load `.kb/index.json`, failing on malformed content or versions.
     pub fn load_index(&self) -> Result<Index, StoreError> {
+        self.check_dir_boundary()?;
         let path = self.index_path();
+        // Never read through a symlink: `read_to_string` follows links.
+        reject_symlink(&path)?;
         let content = fs::read_to_string(&path).map_err(|err| StoreError::IndexCorrupt {
             path: path.display().to_string(),
             reason: format!("cannot read index: {err}"),
@@ -625,7 +655,13 @@ impl Store {
     }
 
     /// Canonical `*.md` files directly under the knowledge directory.
+    ///
+    /// Fail closed: any symlink entry is an error, never silently followed
+    /// or skipped. `WalkDir` with `follow_links(false)` still *lists*
+    /// symlinks, and `is_file`/`is_dir`/`metadata` would follow them, so
+    /// every entry is screened with [`reject_symlink`] first.
     fn record_files(&self) -> Result<Vec<PathBuf>, StoreError> {
+        self.check_dir_boundary()?;
         let mut files = Vec::new();
         for entry in WalkDir::new(self.knowledge_dir())
             .min_depth(1)
@@ -635,6 +671,7 @@ impl Store {
             let entry =
                 entry.map_err(|err| StoreError::InvalidPath(format!("walk failed: {err}")))?;
             let path = entry.path().to_path_buf();
+            reject_symlink(&path)?;
             if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
                 files.push(path);
             }
@@ -648,6 +685,13 @@ impl Store {
         if let Some(id) = expected_id {
             validate_id(id)?;
         }
+        // Belt and suspenders: `reject_symlink(path)` below only screens the
+        // final component (the kernel still resolves symlinked parents), so
+        // screen the store dirs too — a swapped `.kb`/`knowledge` must fail
+        // even on direct reads that bypass `record_files`.
+        self.check_dir_boundary()?;
+        // Never read through a symlink: `metadata`/`is_file` follow links.
+        reject_symlink(path)?;
         let metadata = fs::metadata(path).map_err(|_| StoreError::NotFound(path_label(path)))?;
         if metadata.len() > MAX_FILE_BYTES {
             return Err(StoreError::TooLarge(format!(
@@ -792,6 +836,9 @@ impl Store {
     /// Serialize, size-check, and atomically persist one record, then
     /// refresh the index snapshot.
     fn write_record_unlocked(&self, record: &Record) -> Result<(), StoreError> {
+        // Screen swapped store dirs: `atomic_write` only screens the final
+        // destination component, not symlinked parents.
+        self.check_dir_boundary()?;
         let rendered = record.render_canonical()?;
         if rendered.len() as u64 > MAX_FILE_BYTES {
             return Err(StoreError::TooLarge(format!(
@@ -871,8 +918,56 @@ fn path_label(path: &Path) -> String {
     path.display().to_string()
 }
 
+/// Refuse symlinks fail-closed using `symlink_metadata` (which never follows
+/// links), unlike `is_file` / `is_dir` / `metadata` / `exists`.
+///
+/// Missing paths are fine (`NotFound` passes); anything that *is* a symlink
+/// is an [`StoreError::InvalidPath`], whether dangling or live.
+///
+/// ACCEPTED_LIMITATION (Windows junctions): `symlink_metadata` reports NTFS
+/// symlinks but not directory junctions / mount-point reparse points as
+/// symlinks, so a junctioned `.kb` / `.kb/knowledge` directory would not be
+/// refused on Windows. Closing that gap needs platform-specific APIs (a new
+/// dependency); it is accepted as residual risk in this lane — the primary
+/// target is Unix, where `symlink_metadata` covers symlinks fully.
+pub(crate) fn reject_symlink(path: &Path) -> Result<(), StoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(StoreError::InvalidPath(format!(
+                    "refusing symlinked path: {}",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(StoreError::Io(err)),
+    }
+}
+
 /// Write `bytes` to `path` atomically via temp file + rename.
+///
+/// Exact guarantee scope (deliberately narrow):
+/// - The temp file is created with [`OpenOptions::create_new`] (`O_EXCL`):
+///   it never clobbers an existing file *or* symlink — a name collision
+///   fails instead of overwriting. The destination itself is refused when
+///   it is a symlink (see [`reject_symlink`]).
+/// - The temp file is removed on any failure before the rename, so failed
+///   writes leave no litter (only a temp file this call created is removed;
+///   a colliding pre-existing path is left untouched).
+/// - The temp file lives in the same directory as `path`, so `rename` is an
+///   atomic same-filesystem replacement: concurrent readers see either the
+///   old or the new content, never a torn file.
+/// - Inter-process mutual exclusion is NOT provided here: that stays with
+///   the advisory `.kb/lock` plus the `generation` conflict check on
+///   read-modify-write cycles (see [`crate::lock`]).
+///
+/// What is NOT promised: durability across OS crash / power loss — no
+/// `fsync` of the file or its directory is performed, so a crash may lose
+/// the whole write (never a torn write).
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    reject_symlink(path)?;
     let dir = path
         .parent()
         .ok_or_else(|| StoreError::InvalidPath(format!("no parent dir for {}", path.display())))?;
@@ -883,7 +978,17 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
         now_secs(),
         unique
     ));
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)?;
+    // `create_new` is `O_EXCL`: fail rather than open an existing file/link.
+    let mut tmp_file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let write_outcome = tmp_file.write_all(bytes).and_then(|()| tmp_file.flush());
+    drop(tmp_file);
+    if let Err(err) = write_outcome {
+        let _ = fs::remove_file(&tmp);
+        return Err(StoreError::Io(err));
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(StoreError::Io(err));
+    }
     Ok(())
 }
