@@ -719,6 +719,16 @@ impl Store {
         // Import is a trust boundary: foreign payloads must satisfy the same
         // promotion invariants as the verify/supersede gates (KBINFRA-02).
         if record.status == Status::Verified {
+            // P2: imported methods must also pass the self-claim gate.
+            if let Some(m) = record.method.as_deref() {
+                reject_self_claim(m).map_err(|_| StoreError::Corrupt {
+                    path: "<import>".to_string(),
+                    reason: format!(
+                        "imported verified record '{}' uses a self-claim method",
+                        record.id
+                    ),
+                })?;
+            }
             if !record
                 .method
                 .as_deref()
@@ -832,11 +842,9 @@ fn check_generation(record: &Record, if_generation: Option<u64>) -> Result<(), S
 fn reject_self_claim(method: &str) -> Result<(), StoreError> {
     let lower = method.to_lowercase();
     // Normalize away separators so trivial renames (selfclaim, SelfClaim,
-    // self_report, ...) cannot bypass the gate (KBINFRA-03).
-    let normalized: String = lower
-        .chars()
-        .filter(|c| !matches!(c, '-' | '_' | ' '))
-        .collect();
+    // self_report, self.claim, ...) cannot bypass the gate (KBINFRA-03).
+    // P2: strip every non-alphanumeric char, not just a 3-char denylist.
+    let normalized: String = lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     let bare = matches!(normalized.as_str(), "self" | "ai");
     let phrased = normalized.contains("selfclaim") || normalized.contains("selfreport");
     if bare || phrased {
