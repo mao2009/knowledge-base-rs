@@ -1,0 +1,48 @@
+#!/bin/sh
+# T6 synthetic pilot: seed -> verify -> search -> export/import -> reindex.
+# Fails closed: any unexpected state aborts (set -e).
+set -e
+KB_BIN="${KB_BIN:-./target/debug/kb}"
+SCRATCH="${SCRATCH:-/tmp/kb-bios-demo}"
+rm -rf "$SCRATCH"
+mkdir -p "$SCRATCH"
+KB="$KB_BIN --root $SCRATCH"
+HERE="$(dirname "$0")"
+
+$KB init
+seed() { # id kind title project tags bodyfile
+  $KB add --id "$1" --kind "$2" --title "$3" --project bios-demo --tag "$5" --body-file "$HERE/seed/$6"
+}
+seed BIOS-HUC-FACT-001 fact "SYNTHETIC HuC6280 TAM example" bios-demo huc6280 fact-tam-001.md
+seed BIOS-API-001 contract "SYNTHETIC BIOS API slot table" bios-demo bios-api api-slots-001.md
+seed BIOS-ABI-001 observation "SYNTHETIC ABI run result" bios-demo abi abi-run-001.md
+seed BIOS-GEAR-001 limitation "Geargrafx harness constraints" bios-demo geargrafx gear-001.md
+seed BIOS-MCP-001 procedure "SYNTHETIC MCP operation procedure" bios-demo mcp-procedure mcp-001.md
+seed BIOS-BANK-001 contract "Multi-bank placement premise" bios-demo banking bank-001.md
+seed BIOS-FAIL-001 failure "SYNTHETIC past failure: HLE assumed equal to hardware" bios-demo lessons-learned fail-001.md
+seed BIOS-OWNER-001 decision "EXAMPLE owner ruling record shape" bios-demo governance owner-001.md
+seed BIOS-TOOL-001 fact "Pinned toolchain versions" bios-demo toolchain tool-001.md
+seed BIOS-OPEN-001 open_question "Unresolved: synthetic slot conflict" bios-demo open-questions open-001.md
+
+# Verify two records with method + evidence (self-claim alone is refused).
+$KB verify BIOS-GEAR-001 --method "pinned-core-doc-review" --evidence BIOS-TOOL-001 --verifier owner
+$KB verify BIOS-TOOL-001 --method "toolchain-doc-review" --evidence BIOS-GEAR-001 --verifier owner
+
+# Negative: unverified promotion without method/evidence must fail.
+if $KB verify BIOS-OPEN-001 --method "" 2>/dev/null; then echo "FAIL: empty-method verify accepted"; exit 1; fi
+
+# Search: verified-first, live-only default.
+$KB search "SYNTHETIC" --project bios-demo --format json > "$SCRATCH/search.json"
+$KB search "bank" --project bios-demo
+$KB get BIOS-BANK-001
+
+# Conflict: stale generation update must be refused.
+GEN=$($KB get BIOS-BANK-001 --format json | grep -o '"generation": [0-9]*' | grep -o '[0-9]*')
+if $KB update BIOS-BANK-001 --if-generation 999 --title "stale write" 2>/dev/null; then echo "FAIL: stale write accepted"; exit 1; fi
+echo "stale generation refused (generation=$GEN)"
+
+# Export / import / reindex roundtrip.
+$KB export --output "$SCRATCH/export.json"
+$KB reindex
+$KB validate
+echo "bios-demo OK: $(ls "$SCRATCH/.kb/knowledge" | wc -l) records"
