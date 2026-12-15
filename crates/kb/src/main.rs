@@ -257,8 +257,13 @@ enum Cmd {
         #[arg(long)]
         allow_secrets: bool,
         /// Preserve `verified` status on import. ONLY for restoring your
-        /// own backups; never use for foreign payloads (untrusted imports
-        /// demote `verified` to `unverified`).
+        /// own backups: this flag is an explicit operator trust designation,
+        /// NOT cryptographic proof of backup authenticity. Anyone holding an
+        /// export file can forge its bytes, so never use it for foreign or
+        /// otherwise untrusted payloads. Trusted records still face the same
+        /// mechanical evidence checks as `verify` (existing, non-revoked,
+        /// non-disputed evidence; no self-reference); untrusted imports
+        /// demote `verified` to `unverified`.
         #[arg(long)]
         trust_verified: bool,
     },
@@ -640,6 +645,7 @@ fn run(cli: &Cli) -> Result<i32, String> {
                 "imported": report.imported,
                 "ok": report.is_ok(),
                 "errors": report.errors,
+                "index_errors": report.index_errors,
             });
             if report.is_ok() {
                 emit(
@@ -649,18 +655,26 @@ fn run(cli: &Cli) -> Result<i32, String> {
                 );
                 Ok(0)
             } else {
-                emit(
-                    cli.format,
-                    &value,
-                    &format!(
-                        "imported {} records with {} error(s)",
-                        report.imported,
-                        report.errors.len()
-                    ),
-                );
+                // The summary keeps saved-but-stale-index records distinct
+                // from unsaved ones: `index_errors` entries persisted
+                // canonically and recover via `kb reindex` (never re-import).
+                let mut summary = format!("imported {} records", report.imported);
+                if !report.errors.is_empty() {
+                    summary.push_str(&format!(" with {} error(s)", report.errors.len()));
+                }
+                if !report.index_errors.is_empty() {
+                    summary.push_str(&format!(
+                        " with {} index sync error(s): canonical records persisted; re-run `kb reindex`, do not re-import",
+                        report.index_errors.len()
+                    ));
+                }
+                emit(cli.format, &value, &summary);
                 if matches!(cli.format, Format::Text) {
                     for err in &report.errors {
                         println!("  - {err}");
+                    }
+                    for err in &report.index_errors {
+                        println!("  ! {err}");
                     }
                 }
                 Ok(1)
