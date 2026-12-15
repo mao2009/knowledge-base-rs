@@ -77,6 +77,9 @@ fn json_and_sarif_outputs_parse() {
 #[test]
 fn verify_answers_strict_fails_on_qa_warning() {
     // Fresh scaffold ships a QA case without required evidence (KB009 warning).
+    // Cover it with an (empty) answer so only the warning remains: default
+    // passes, --strict fails. (Uncovered QA cases are KB009 errors since
+    // lane-e, so the answer file is required for this warning-only setup.)
     let dir = fresh_dir("strict");
     assert!(Command::new(bin())
         .arg("init")
@@ -85,6 +88,12 @@ fn verify_answers_strict_fails_on_qa_warning() {
         .status()
         .unwrap()
         .success());
+    std::fs::create_dir_all(dir.join("answers")).unwrap();
+    std::fs::write(
+        dir.join("answers").join("QA-EXAMPLE-001.yaml"),
+        "qa_id: QA-EXAMPLE-001\nevidence_cited: []\nclaims_confirmed: false\nnote: test\n",
+    )
+    .unwrap();
     let (code_default, _) = run(&dir, &["verify-answers"]);
     assert_eq!(code_default, 0);
     let (code_strict, out) = run(&dir, &["verify-answers", "--strict"]);
