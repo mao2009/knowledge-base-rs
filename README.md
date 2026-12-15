@@ -96,6 +96,12 @@ cargo build --workspace --release
 
 AI エージェント連携の導入手順は [`AGENTS.md`](AGENTS.md) を参照。
 
+## Support this project
+
+If you find this project useful, you can support its maintenance via [GitHub Sponsors](https://github.com/sponsors/mao2009).
+
+Support is entirely optional and does not change the MIT license, add paid features, or include any SLA. Sponsorship does not affect how issues or feature requests are handled.
+
 ## ライセンス
 
 MIT（[`LICENSE`](LICENSE)）。
