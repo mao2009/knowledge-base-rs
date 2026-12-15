@@ -2416,3 +2416,38 @@ fn r22_pin_set_completeness_enforced_on_reads() {
     assert!(reason.contains("KB-E2"), "{reason}");
     assert!(reason.contains("no verification pin"), "{reason}");
 }
+
+#[test]
+fn verified_without_evidence_is_ineffective() {
+    // A-FOLLOW_UP: a `verified` record with empty evidence (reachable only
+    // via out-of-band canonical edit) must not read as effective, even
+    // though `verify` refuses to create one.
+    let (root, store) = init_store("no-evidence");
+    store.add(new_record("KB-001"), false).unwrap();
+    store.add(new_record("KB-EV"), false).unwrap();
+    store
+        .verify(
+            "KB-001",
+            VerifyRequest {
+                method: "lab-notebook".to_string(),
+                evidence: vec!["KB-EV".to_string()],
+                verifier: None,
+                note: None,
+                if_generation: None,
+                allow_secrets: false,
+            },
+        )
+        .unwrap();
+    let path = root.join(".kb/knowledge/KB-001.md");
+    let content = fs::read_to_string(&path).unwrap();
+    assert!(content.contains("- KB-EV"), "{content}");
+    fs::write(&path, content.replace("evidence:\n- KB-EV", "evidence: []")).unwrap();
+    let main = store.get("KB-001").unwrap();
+    assert_eq!(main.status, Status::Verified);
+    let eff = main
+        .effectiveness
+        .clone()
+        .expect("reads attach effectiveness");
+    assert!(!eff.effective, "{eff:?}");
+    assert!(eff.reason.unwrap().contains("no evidence"), "{main:?}");
+}

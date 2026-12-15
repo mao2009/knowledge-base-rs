@@ -242,7 +242,11 @@ enum Cmd {
         if_generation: Option<u64>,
     },
     /// Check every record plus cross-references and the index.
-    Validate,
+    Validate {
+        /// Treat warnings (e.g. re-verify-needed records) as failures.
+        #[arg(long)]
+        strict: bool,
+    },
     /// Rebuild `.kb/index.json` from the canonical files.
     Reindex,
     /// Export every record as JSON (to stdout or `--output`).
@@ -590,33 +594,50 @@ fn run(cli: &Cli) -> Result<i32, String> {
             );
             Ok(0)
         }
-        Cmd::Validate => {
+        Cmd::Validate { strict } => {
             let store = open_store(&cli.root)?;
             let report = store.validate().map_err(|err| err.to_string())?;
+            // B-FOLLOW_UP: surface warnings (re-verify/depth/disputed) that
+            // reads already enforce; warnings alone keep exit 0 unless
+            // --strict (same contract as the knowledge-base CLI).
+            let failed = !report.is_ok() || (*strict && !report.warnings.is_empty());
             let value = serde_json::json!({
                 "checked": report.checked,
-                "ok": report.is_ok(),
+                "ok": !failed,
                 "errors": report.errors,
+                "warnings": report.warnings,
             });
-            if report.is_ok() {
+            if failed {
                 emit(
                     cli.format,
                     &value,
-                    &format!("ok: {} records checked", report.checked),
-                );
-                Ok(0)
-            } else {
-                emit(
-                    cli.format,
-                    &value,
-                    &format!("FAIL: {} problem(s)", report.errors.len()),
+                    &format!(
+                        "FAIL: {} problem(s), {} warning(s)",
+                        report.errors.len(),
+                        report.warnings.len()
+                    ),
                 );
                 if matches!(cli.format, Format::Text) {
                     for err in &report.errors {
                         println!("  - {err}");
                     }
+                    for warn in &report.warnings {
+                        println!("  ! {warn}");
+                    }
                 }
                 Ok(1)
+            } else {
+                emit(
+                    cli.format,
+                    &value,
+                    &format!("ok: {} records checked", report.checked),
+                );
+                if matches!(cli.format, Format::Text) && !report.warnings.is_empty() {
+                    for warn in &report.warnings {
+                        println!("  ! {warn}");
+                    }
+                }
+                Ok(0)
             }
         }
         Cmd::Reindex => {

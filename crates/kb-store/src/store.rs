@@ -1488,6 +1488,15 @@ fn check_evidence_inner(
     visiting: &mut Vec<String>,
     depth: usize,
 ) -> Option<String> {
+    // Defense in depth (review FOLLOW_UP): a `verified` record with no
+    // evidence at all is never servable, even though `verify` refuses to
+    // create one (reachable only via out-of-band canonical edit).
+    if record.evidence.is_empty() {
+        return Some(format!(
+            "verified record '{}' cites no evidence (re-verify to restore validity)",
+            record.id
+        ));
+    }
     // Pin-set completeness (KB-R22/KB-R12): a present pin set must
     // correspond exactly to the cited evidence — one pin per evidence ID,
     // no duplicates, no extras. Generation skew alone is ignored (the

@@ -483,3 +483,52 @@ fn t7_list_text_flags_ineffective_verified() {
         serde_json::Value::Bool(false)
     );
 }
+
+#[test]
+fn t8_validate_surfaces_warnings_and_strict_fails() {
+    // B-FOLLOW_UP: `validate` must surface re-verify warnings in JSON and
+    // text, and fail under --strict while staying exit 0 by default.
+    let root = test_root("t8-validate-warn");
+    must_ok(&root, &["init"]);
+    add(&root, "KB-EV", &[]);
+    must_ok(
+        &root,
+        &[
+            "add",
+            "--id",
+            "KB-MAIN",
+            "--kind",
+            "contract",
+            "--title",
+            "Title",
+            "--project",
+            "p",
+            "--body",
+            "b",
+        ],
+    );
+    must_ok(
+        &root,
+        &["verify", "KB-MAIN", "--method", "m", "--evidence", "KB-EV"],
+    );
+    must_ok(&root, &["dispute", "KB-EV", "--note", "contested"]);
+    let report = must_ok(&root, &["validate"]);
+    assert_eq!(report["ok"], true, "{report}");
+    assert!(
+        !report["warnings"].as_array().unwrap().is_empty(),
+        "{report}"
+    );
+    // default text run stays exit 0 but prints the warning
+    let out = kb_text(&root, &["validate"]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(text.contains('!'), "{text}");
+    // --strict turns warnings into failure
+    let strict_out = kb_text(&root, &["validate", "--strict"]);
+    assert_eq!(strict_out.status.code(), Some(1));
+    // JSON under --strict reports ok:false
+    let out = kb(&root, &["validate", "--strict"]);
+    assert_eq!(out.status.code(), Some(1));
+    let strict_json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("strict JSON");
+    assert_eq!(strict_json["ok"], false, "{strict_json}");
+}
