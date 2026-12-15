@@ -448,8 +448,11 @@ impl Store {
                     "record '{id}' cites itself as evidence"
                 )));
             }
-            validate_id(evidence_id)
-                .map_err(|_| StoreError::UnknownEvidence(evidence_id.clone()))?;
+            validate_id(evidence_id).map_err(|_| {
+                StoreError::InvalidId(format!(
+                    "'evidence' reference for record '{id}' {ID_SHAPE_HINT}"
+                ))
+            })?;
             // Read each evidence record through the canonical path: this
             // enforces a valid ID, an in-bounds location, successful parse,
             // schema validity, and the filename-ID match (KB-R05).
@@ -830,9 +833,11 @@ impl Store {
     ///
     /// Validation is two-pass and order-independent: every record is
     /// mechanically validated (including cross-references inside the payload)
-    /// before anything is written, and a record whose evidence or
-    /// `superseded_by` target failed to import is itself an error, so a
-    /// partial failure never leaves dependents dangling. Duplicate IDs
+    /// before anything is written, and — on the `--trust-verified` path — a
+    /// record whose evidence or `superseded_by` target failed to import is
+    /// itself an error, so a partial failure never leaves dependents
+    /// dangling. (Untrusted imports demote instead of cascading; dangling
+    /// references there are reported later by `validate`.) Duplicate IDs
     /// (against the store or inside the payload) are per-record errors,
     /// never silent overwrites.
     ///
@@ -1360,11 +1365,16 @@ impl Store {
 }
 
 /// Display label for a record ID that may itself be missing/invalid.
+///
+/// D-2: never echo an unvalidated foreign ID (it may carry secret-like
+/// content); use a static placeholder unless the ID is well-formed.
 fn record_label(id: &str) -> String {
     if id.is_empty() {
         "<missing id>".to_string()
-    } else {
+    } else if validate_id(id).is_ok() {
         id.to_string()
+    } else {
+        "<invalid id>".to_string()
     }
 }
 

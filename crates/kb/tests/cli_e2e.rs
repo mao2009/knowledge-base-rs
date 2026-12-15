@@ -427,3 +427,44 @@ fn t6_import_index_sync_points_at_reindex() {
     let report = must_ok(&root2, &["validate"]);
     assert_eq!(report["ok"], true);
 }
+
+#[test]
+fn t7_list_text_flags_ineffective_verified() {
+    // B-FOLLOW_UP: text summaries must not present ineffective `verified`
+    // as currently valid.
+    let root = test_root("t7-ineffective");
+    must_ok(&root, &["init"]);
+    add(&root, "KB-EV", &[]);
+    must_ok(
+        &root,
+        &[
+            "add",
+            "--id", "KB-MAIN",
+            "--kind", "contract",
+            "--title", "Title KB-MAIN",
+            "--project", "bios",
+            "--body", "Body of KB-MAIN.",
+        ],
+    );
+    must_ok(
+        &root,
+        &["verify", "KB-MAIN", "--method", "lab-notebook", "--evidence", "KB-EV"],
+    );
+    must_ok(&root, &["invalidate", "KB-EV", "--reason", "retracted"]);
+    let out = kb_text(&root, &["list"]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        text.contains("KB-MAIN") && text.contains("ineffective"),
+        "{text}"
+    );
+    // JSON carries the machine-readable flag.
+    let listed = must_ok(&root, &["list"]);
+    let main = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "KB-MAIN")
+        .unwrap();
+    assert_eq!(main["effectiveness"]["effective"], serde_json::Value::Bool(false));
+}

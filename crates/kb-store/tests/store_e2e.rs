@@ -2164,3 +2164,51 @@ fn r17_revoke_paths_preserve_provenance_and_freeze_body() {
     );
     assert_eq!(store.get("KB-001").unwrap().status, Status::Invalidated);
 }
+
+#[test]
+fn verify_evidence_shape_errors_never_echo() {
+    // D-1: invalid-shaped evidence IDs are refused as InvalidId without
+    // echoing the rejected value (which may carry secret-like content).
+    let (_root, store) = init_store("verify-noecho");
+    store.add(new_record("KB-001"), false).unwrap();
+    let err = store
+        .verify(
+            "KB-001",
+            VerifyRequest {
+                method: "lab-notebook".to_string(),
+                evidence: vec!["ghp_deadbeef123".to_string()],
+                verifier: None,
+                note: None,
+                if_generation: None,
+                allow_secrets: false,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, kb_store::StoreError::InvalidId(_)),
+        "{err:?}"
+    );
+    assert!(!format!("{err}").contains("ghp_deadbeef123"), "{err:?}");
+}
+
+#[test]
+fn import_invalid_id_errors_never_echo() {
+    // D-2: the import error wrapper must not echo a raw foreign id.
+    let (_root, store) = init_store("import-noecho");
+    store.add(new_record("KB-SEED"), false).unwrap();
+    let exported = store.export_json().unwrap();
+    let mut records: Vec<serde_json::Value> = serde_json::from_str(&exported).unwrap();
+    records[0]["id"] = serde_json::Value::String("ghp_deadbeef123".to_string());
+    let (_root2, store2) = init_store("import-noecho-2");
+    let payload = serde_json::to_string(&records).unwrap();
+    let report = store2
+        .import_json(&payload, false, false)
+        .unwrap();
+    assert_eq!(report.imported, 0, "{report:?}");
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    assert!(report.errors[0].contains("<invalid id>"), "{report:?}");
+    assert!(
+        !report.errors[0].contains("ghp_deadbeef123"),
+        "{report:?}"
+    );
+}

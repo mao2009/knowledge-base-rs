@@ -369,7 +369,15 @@ fn run(cli: &Cli) -> Result<i32, String> {
                 &format_list_text(
                     &records
                         .iter()
-                        .map(|r| (r.id.as_str(), r.kind, r.status, r.title.as_str()))
+                        .map(|r| {
+                            (
+                                r.id.as_str(),
+                                r.kind,
+                                r.status,
+                                r.title.as_str(),
+                                r.effectiveness.as_ref().map(|e| e.effective),
+                            )
+                        })
                         .collect::<Vec<_>>(),
                 ),
             );
@@ -408,7 +416,15 @@ fn run(cli: &Cli) -> Result<i32, String> {
                 &format_list_text(
                     &hits
                         .iter()
-                        .map(|h| (h.id.as_str(), h.kind, h.status, h.title.as_str()))
+                        .map(|h| {
+                            (
+                                h.id.as_str(),
+                                h.kind,
+                                h.status,
+                                h.title.as_str(),
+                                Some(h.effective),
+                            )
+                        })
                         .collect::<Vec<_>>(),
                 ),
             );
@@ -724,13 +740,19 @@ fn emit(format: Format, value: &serde_json::Value, text: &str) {
 }
 
 /// Human-readable one-line summary list for `list`/`search` results.
-fn format_list_text(rows: &[(&str, Kind, Status, &str)]) -> String {
+fn format_list_text(rows: &[(&str, Kind, Status, &str, Option<bool>)]) -> String {
     if rows.is_empty() {
         return "(no records)".to_string();
     }
     rows.iter()
-        .map(|(id, kind, status, title)| {
-            format!("{} [{}] {} ({})", id, kind.as_str(), title, status.as_str())
+        .map(|(id, kind, status, title, effective)| {
+            // B-FOLLOW_UP: text summaries must not present ineffective
+            // `verified` as currently valid; JSON already carries the flag.
+            let standing = match (status, effective) {
+                (Status::Verified, Some(false)) => "verified, ineffective",
+                _ => status.as_str(),
+            };
+            format!("{} [{}] {} ({})", id, kind.as_str(), title, standing)
         })
         .collect::<Vec<_>>()
         .join("\n")

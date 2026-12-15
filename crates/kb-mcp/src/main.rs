@@ -541,12 +541,21 @@ fn tool_project_context(store: &Store, args: &Map<String, Value>) -> Result<Valu
         .iter()
         .take(limit)
         .map(|record| {
-            serde_json::json!({
+            // B-FOLLOW_UP: project summaries must carry the effectiveness
+            // signal so ineffective `verified` is not presented as valid.
+            let mut item = serde_json::json!({
                 "id": record.id,
                 "title": record.title,
                 "kind": record.kind.as_str(),
                 "status": record.status.as_str(),
-            })
+            });
+            if let Some(eff) = &record.effectiveness {
+                item["effective"] = serde_json::Value::Bool(eff.effective);
+                if let Some(reason) = &eff.reason {
+                    item["effectiveness_reason"] = serde_json::Value::String(reason.clone());
+                }
+            }
+            item
         })
         .collect();
     Ok(tool_ok(&serde_json::json!({
