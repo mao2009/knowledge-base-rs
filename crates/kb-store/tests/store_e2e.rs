@@ -260,7 +260,15 @@ fn verify_success_and_frozen_update() {
 
     // Verified records can now be revoked (verified -> invalidated); the
     // body stays frozen and revocation preserves the verification provenance.
-    let revoked = store.invalidate("KB-001", None, None, false).unwrap();
+    // KB-R17: revoking a verified record requires a non-empty reason.
+    let revoked = store
+        .invalidate(
+            "KB-001",
+            Some("superseded by rev C".to_string()),
+            None,
+            false,
+        )
+        .unwrap();
     assert_eq!(revoked.status, Status::Invalidated);
 }
 
@@ -1928,4 +1936,231 @@ fn import_index_sync_is_recoverable_without_reimport() {
     fs::remove_dir(root2.join(".kb/index.json")).unwrap();
     assert_eq!(store2.reindex().unwrap().len(), 2);
     assert!(store2.validate().unwrap().is_ok());
+}
+
+#[test]
+fn r16_invalid_id_errors_never_echo_free_text() {
+    // KB-R16: every `InvalidId` rejection names the field and the validated
+    // record id only; the offending value (which may carry secret-like
+    // text) must appear nowhere in the `Display` string.
+    const SECRET_EVIDENCE: &str = "ghp_r16_evidence_secret_001";
+    const SECRET_RELATED: &str = "AKIA r16 related secret 002";
+    const SECRET_TARGET: &str = "ghp_r16_supersede_secret_003";
+    const SECRET_LOOKUP: &str = "ghp_r16_lookup_secret_004";
+    let (_root, store) = init_store("r16-noecho");
+    store.add(new_record("KB-001"), false).unwrap();
+    store.add(new_record("KB-002"), false).unwrap();
+
+    let err = store
+        .update(
+            "KB-001",
+            UpdateRequest {
+                evidence: Some(vec![SECRET_EVIDENCE.to_string()]),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::InvalidId(_)), "{err:?}");
+    let message = err.to_string();
+    assert!(message.contains("KB-001"), "{message}");
+    assert!(message.contains("evidence"), "{message}");
+    assert!(!message.contains(SECRET_EVIDENCE), "{message}");
+
+    let err = store
+        .update(
+            "KB-001",
+            UpdateRequest {
+                related: Some(vec![SECRET_RELATED.to_string()]),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::InvalidId(_)), "{err:?}");
+    let message = err.to_string();
+    assert!(message.contains("KB-001"), "{message}");
+    assert!(message.contains("related"), "{message}");
+    assert!(!message.contains(SECRET_RELATED), "{message}");
+
+    // Nothing was persisted through the refused updates.
+    let record = store.get("KB-001").unwrap();
+    assert!(record.evidence.is_empty(), "{record:?}");
+    assert!(record.related.is_empty(), "{record:?}");
+
+    let err = store.supersede("KB-002", SECRET_TARGET, None).unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::InvalidId(_)), "{err:?}");
+    assert!(!err.to_string().contains(SECRET_TARGET), "{err}");
+
+    // Lookup paths (`record_path` / `add`) echo nothing either.
+    let err = store.get(SECRET_LOOKUP).unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::InvalidId(_)), "{err:?}");
+    assert!(!err.to_string().contains(SECRET_LOOKUP), "{err}");
+    let mut input = new_record(SECRET_LOOKUP);
+    input.id = SECRET_LOOKUP.to_string();
+    let err = store.add(input, false).unwrap_err();
+    assert!(matches!(err, kb_store::StoreError::InvalidId(_)), "{err:?}");
+    assert!(!err.to_string().contains(SECRET_LOOKUP), "{err}");
+}
+
+#[test]
+fn r16_import_reference_errors_never_echo_free_text() {
+    // KB-R16: the `<import>` reference check names the field and the
+    // validated record id only; the smuggled value must appear nowhere.
+    const SECRET_REF: &str = "ghp_r16_import_secret_005";
+    let (_root, store) = init_store("r16-import-noecho");
+    store.add(new_record("KB-002"), false).unwrap();
+    let exported = store.export_json().unwrap();
+    let mut records: Vec<serde_json::Value> = serde_json::from_str(&exported).unwrap();
+    records[0]["related"] =
+        serde_json::Value::Array(vec![serde_json::Value::String(SECRET_REF.to_string())]);
+    let (_root2, store2) = init_store("r16-import-noecho-2");
+    let report = store2
+        .import_json(&serde_json::to_string(&records).unwrap(), false, false)
+        .unwrap();
+    assert_eq!(report.imported, 0, "{report:?}");
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    assert!(report.errors[0].contains("invalid reference"), "{report:?}");
+    assert!(report.errors[0].contains("KB-002"), "{report:?}");
+    assert!(!report.errors[0].contains(SECRET_REF), "{report:?}");
+}
+
+#[test]
+fn r17_revoking_verified_record_requires_reason() {
+    // KB-R17: disputing/invalidating a `verified` record without a
+    // non-empty reason is refused; `unverified`/`disputed` records stay
+    // optional.
+    let (_root, store) = init_store("r17-reason");
+    store.add(new_record("KB-001"), false).unwrap();
+    store.add(new_record("KB-EV"), false).unwrap();
+    store.add(new_record("KB-PLAIN"), false).unwrap();
+    verify_with(&store, "KB-001", &["KB-EV"]);
+
+    for note in [None, Some(String::new()), Some("   ".to_string())] {
+        let err = store.dispute("KB-001", note, None, false).unwrap_err();
+        assert!(
+            matches!(err, kb_store::StoreError::MissingReason(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("KB-001"), "{err}");
+    }
+    for reason in [None, Some(String::new()), Some("   ".to_string())] {
+        let err = store.invalidate("KB-001", reason, None, false).unwrap_err();
+        assert!(
+            matches!(err, kb_store::StoreError::MissingReason(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("KB-001"), "{err}");
+    }
+    // Refused revocations change nothing.
+    assert_eq!(store.get("KB-001").unwrap().status, Status::Verified);
+
+    // Unverified records: reason stays optional on both paths.
+    let disputed = store.dispute("KB-PLAIN", None, None, false).unwrap();
+    assert_eq!(disputed.status, Status::Disputed);
+    let invalid = store.invalidate("KB-PLAIN", None, None, false).unwrap();
+    assert_eq!(invalid.status, Status::Invalidated);
+
+    // A disputed (previously verified) record invalidates without a reason:
+    // the mandate covers records that are currently `verified`.
+    store.add(new_record("KB-002"), false).unwrap();
+    verify_with(&store, "KB-002", &["KB-EV"]);
+    store
+        .dispute("KB-002", Some("needs review".to_string()), None, false)
+        .unwrap();
+    let invalid = store.invalidate("KB-002", None, None, false).unwrap();
+    assert_eq!(invalid.status, Status::Invalidated);
+}
+
+#[test]
+fn r17_revoke_paths_preserve_provenance_and_freeze_body() {
+    // KB-R17: dispute/invalidate preserve method/verifier/verified_at and
+    // set only the note; the body stays frozen; return to `verified` goes
+    // through `verify` only.
+    let (_root, store) = init_store("r17-provenance");
+    store.add(new_record("KB-001"), false).unwrap();
+    store.add(new_record("KB-EV"), false).unwrap();
+    let verified = verify_with(&store, "KB-001", &["KB-EV"]);
+    let provenance = verified
+        .verification
+        .clone()
+        .expect("verify sets provenance");
+    assert!(provenance.verified_at.is_some(), "{verified:?}");
+    assert_eq!(verified.body, "Body of KB-001 about secure boot order.");
+
+    let disputed = store
+        .dispute(
+            "KB-001",
+            Some("conflicting errata".to_string()),
+            None,
+            false,
+        )
+        .unwrap();
+    assert_eq!(disputed.status, Status::Disputed);
+    // Not silently back to verified, body untouched, provenance kept.
+    assert_ne!(disputed.status, Status::Verified);
+    assert_eq!(disputed.body, verified.body, "{disputed:?}");
+    assert_eq!(disputed.title, verified.title, "{disputed:?}");
+    let provenance = disputed.verification.expect("provenance is kept");
+    assert_eq!(provenance.method, "lab-notebook");
+    assert_eq!(
+        provenance.verified_at,
+        verified.verification.as_ref().unwrap().verified_at
+    );
+    assert_eq!(provenance.note.as_deref(), Some("conflicting errata"));
+
+    // Re-promotion to `verified` goes through `verify` with fresh grounds
+    // (no silent return: only the verify path restores it).
+    let reverified = verify_with(&store, "KB-001", &["KB-EV"]);
+    assert_eq!(reverified.status, Status::Verified);
+    assert_eq!(reverified.body, verified.body, "{reverified:?}");
+
+    let invalid = store
+        .invalidate("KB-001", Some("errata confirmed".to_string()), None, false)
+        .unwrap();
+    assert_eq!(invalid.status, Status::Invalidated);
+    assert_eq!(invalid.body, verified.body, "{invalid:?}");
+    let provenance = invalid.verification.expect("provenance is kept");
+    assert_eq!(provenance.method, "lab-notebook");
+    assert_eq!(
+        provenance.verified_at,
+        verified.verification.as_ref().unwrap().verified_at
+    );
+    assert_eq!(provenance.note.as_deref(), Some("errata confirmed"));
+
+    // Content stays frozen on the revoked record.
+    let err = store
+        .update(
+            "KB-001",
+            UpdateRequest {
+                body: Some("edited after revoke".to_string()),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, kb_store::StoreError::ReadOnlyStatus(_, _)),
+        "{err:?}"
+    );
+
+    // `invalidated` is terminal: even `verify` cannot silently revive it.
+    let err = store
+        .verify(
+            "KB-001",
+            VerifyRequest {
+                method: "lab-notebook".to_string(),
+                evidence: vec!["KB-EV".to_string()],
+                verifier: None,
+                note: None,
+                if_generation: None,
+                allow_secrets: false,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, kb_store::StoreError::InvalidTransition { .. }),
+        "{err:?}"
+    );
+    assert_eq!(store.get("KB-001").unwrap().status, Status::Invalidated);
 }

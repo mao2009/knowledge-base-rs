@@ -18,6 +18,9 @@ pub const MIN_ID_LEN: usize = 2;
 /// Maximum record-ID length in bytes.
 pub const MAX_ID_LEN: usize = 64;
 
+/// Static ID-shape hint used in [`StoreError::InvalidId`] descriptors (KB-R16).
+pub(crate) const ID_SHAPE_HINT: &str = "must match ^[A-Z0-9][A-Z0-9_-]{1,63}$";
+
 /// Record kind vocabulary (spec §5). Kind and status are independent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -119,18 +122,23 @@ pub fn is_content_frozen(status: Status) -> bool {
 /// The charset excludes `.` and `/`, so a valid ID can never escape the
 /// canonical `<root>/.kb/knowledge/<ID>.md` path.
 pub fn validate_id(id: &str) -> Result<(), StoreError> {
+    // KB-R16: never echo the rejected value: it may carry
+    // attacker-influenced free text or secret-like content. Callers that
+    // know a safe context (field name, validated record id) attach it via
+    // their own `InvalidId` descriptor instead.
+    let shape = || StoreError::InvalidId(ID_SHAPE_HINT.to_string());
     let bytes = id.as_bytes();
     if bytes.len() < MIN_ID_LEN || bytes.len() > MAX_ID_LEN {
-        return Err(StoreError::InvalidId(id.to_string()));
+        return Err(shape());
     }
     if !is_upper_alnum(bytes[0]) {
-        return Err(StoreError::InvalidId(id.to_string()));
+        return Err(shape());
     }
     let rest_ok = bytes[1..]
         .iter()
         .all(|b| is_upper_alnum(*b) || *b == b'_' || *b == b'-');
     if !rest_ok {
-        return Err(StoreError::InvalidId(id.to_string()));
+        return Err(shape());
     }
     Ok(())
 }

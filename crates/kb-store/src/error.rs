@@ -6,8 +6,20 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum StoreError {
     /// Record ID outside `^[A-Z0-9][A-Z0-9_-]{1,63}$` (also covers `..`/`/`).
-    #[error("invalid id '{0}': must match ^[A-Z0-9][A-Z0-9_-]{{1,63}}$")]
+    ///
+    /// The payload is a safe descriptor (field name, reason, validated
+    /// record id) and never the offending value: rejected values may carry
+    /// attacker-influenced free text or secret-like content that must not
+    /// be echoed into error strings (KB-R16).
+    #[error("invalid id: {0}")]
     InvalidId(String),
+    /// `dispute`/`invalidate` of a `verified` record without a reason.
+    ///
+    /// Revoking a `verified` record requires a non-empty note/reason
+    /// (KB-R17); revoking `unverified`/`disputed` records leaves it
+    /// optional. The payload is the validated record ID.
+    #[error("revoking verified record '{0}' requires a non-empty reason")]
+    MissingReason(String),
     /// Path outside the canonical store layout.
     #[error("invalid path: {0}")]
     InvalidPath(String),

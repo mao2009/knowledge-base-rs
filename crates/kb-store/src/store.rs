@@ -21,7 +21,7 @@ use crate::index::{Index, INDEX_VERSION};
 use crate::lock::LockGuard;
 use crate::model::{
     can_transition, content_hash, filename_for, is_content_frozen, validate_id, Effectiveness,
-    EvidencePin, Kind, Record, Status, Verification, CURRENT_SCHEMA_VERSION,
+    EvidencePin, Kind, Record, Status, Verification, CURRENT_SCHEMA_VERSION, ID_SHAPE_HINT,
 };
 use crate::search::{self, SearchHit, SearchQuery};
 use crate::secrets::record_contains_secret;
@@ -377,14 +377,26 @@ impl Store {
         if let Some(evidence) = req.evidence {
             // P1: ID-reference fields are ID-shaped by construction; validate
             // so free text (or secrets) cannot be smuggled through them.
+            // KB-R16: never echo the rejected entry (attacker-influenced
+            // free text); name the field and the validated record id only.
             for e in &evidence {
-                validate_id(e).map_err(|_| StoreError::InvalidId(e.clone()))?;
+                validate_id(e).map_err(|_| {
+                    StoreError::InvalidId(format!(
+                        "'evidence' reference for record '{}' {ID_SHAPE_HINT}",
+                        record.id
+                    ))
+                })?;
             }
             record.evidence = evidence;
         }
         if let Some(related) = req.related {
             for r in &related {
-                validate_id(r).map_err(|_| StoreError::InvalidId(r.clone()))?;
+                validate_id(r).map_err(|_| {
+                    StoreError::InvalidId(format!(
+                        "'related' reference for record '{}' {ID_SHAPE_HINT}",
+                        record.id
+                    ))
+                })?;
             }
             record.related = related;
         }
@@ -486,7 +498,12 @@ impl Store {
         Ok(record)
     }
 
-    /// Mark a record `disputed` (`unverified -> disputed`).
+    /// Mark a record `disputed` (from `unverified` or `verified`).
+    ///
+    /// Revocation preserves any pre-existing verification provenance
+    /// (method / verifier / verified_at); only the dispute note is set.
+    /// Revoking a `verified` record requires a non-empty note (KB-R17);
+    /// disputing an `unverified` record leaves it optional.
     pub fn dispute(
         &self,
         id: &str,
@@ -497,9 +514,17 @@ impl Store {
         let _lock = LockGuard::acquire(&self.kb_dir())?;
         let path = self.record_path(id)?;
         let mut record = self.read_record(&path, Some(id))?;
+        // KB-R17: revoking a verified record without a recorded reason is
+        // refused before any state change; unverified records stay optional.
+        if record.status == Status::Verified
+            && note.as_deref().map_or(true, |n| n.trim().is_empty())
+        {
+            return Err(StoreError::MissingReason(record.id.clone()));
+        }
         self.transition_unlocked(&mut record, Status::Disputed, if_generation)?;
         // Revocation preserves any pre-existing verification provenance
-        // (method / verifier); only the dispute note is set (KB-R06).
+        // (method / verifier / verified_at); only the dispute note is
+        // set (KB-R06).
         if let Some(note) = note {
             match record.verification.take() {
                 Some(mut existing) => {
@@ -522,7 +547,13 @@ impl Store {
         Ok(record)
     }
 
-    /// Mark a record `invalidated`, optionally recording a reason.
+    /// Mark a record `invalidated`.
+    ///
+    /// Revocation preserves any pre-existing verification provenance
+    /// (method / verifier / verified_at); only the invalidation reason is
+    /// recorded as the note. Revoking a `verified` record requires a
+    /// non-empty reason (KB-R17); revoking an `unverified` or `disputed`
+    /// record leaves it optional.
     pub fn invalidate(
         &self,
         id: &str,
@@ -533,9 +564,17 @@ impl Store {
         let _lock = LockGuard::acquire(&self.kb_dir())?;
         let path = self.record_path(id)?;
         let mut record = self.read_record(&path, Some(id))?;
+        // KB-R17: revoking a verified record without a recorded reason is
+        // refused before any state change; other states stay optional.
+        if record.status == Status::Verified
+            && reason.as_deref().map_or(true, |n| n.trim().is_empty())
+        {
+            return Err(StoreError::MissingReason(record.id.clone()));
+        }
         self.transition_unlocked(&mut record, Status::Invalidated, if_generation)?;
         // Revocation preserves any pre-existing verification provenance
-        // (method / verifier); only the invalidation reason is recorded as
+        // (method / verifier / verified_at); only the invalidation reason
+        // is recorded as
         // the note (KB-R06).
         match record.verification.take() {
             Some(mut existing) => {
@@ -564,7 +603,11 @@ impl Store {
         superseded_by: &str,
         if_generation: Option<u64>,
     ) -> Result<Record, StoreError> {
-        validate_id(superseded_by).map_err(|_| StoreError::InvalidId(superseded_by.to_string()))?;
+        // KB-R16: never echo the rejected target (operator-supplied free
+        // text); name the field and the shape reason only.
+        validate_id(superseded_by).map_err(|_| {
+            StoreError::InvalidId(format!("'superseded_by' target {ID_SHAPE_HINT}"))
+        })?;
         let _lock = LockGuard::acquire(&self.kb_dir())?;
         let target_path = self.record_path(superseded_by)?;
         if !target_path.exists() {
@@ -1131,17 +1174,35 @@ impl Store {
         }
         // P1: reference fields must be ID-shaped on import as well; free
         // text persisted here would bypass both validation and secret scan.
-        for field in record
-            .related
-            .iter()
-            .chain(record.evidence.iter())
-            .chain(record.supersedes.iter())
-            .chain(record.superseded_by.iter())
-        {
-            validate_id(field).map_err(|_| StoreError::Corrupt {
-                path: "<import>".to_string(),
-                reason: format!("record '{}' has invalid reference '{field}'", record.id),
-            })?;
+        // KB-R16: never echo the rejected value (import payloads are a
+        // trust boundary); name the field and the validated record id only.
+        for (field, values) in [
+            ("related", record.related.as_slice()),
+            ("evidence", record.evidence.as_slice()),
+        ] {
+            for value in values {
+                validate_id(value).map_err(|_| StoreError::Corrupt {
+                    path: "<import>".to_string(),
+                    reason: format!(
+                        "record '{}' has invalid reference in '{field}': {ID_SHAPE_HINT}",
+                        record.id
+                    ),
+                })?;
+            }
+        }
+        for (field, target) in [
+            ("supersedes", record.supersedes.as_ref()),
+            ("superseded_by", record.superseded_by.as_ref()),
+        ] {
+            if let Some(value) = target {
+                validate_id(value).map_err(|_| StoreError::Corrupt {
+                    path: "<import>".to_string(),
+                    reason: format!(
+                        "record '{}' has invalid reference in '{field}': {ID_SHAPE_HINT}",
+                        record.id
+                    ),
+                })?;
+            }
         }
         self.check_record_writable(record, allow_secrets)?;
         // Import is a trust boundary: foreign payloads must satisfy the same
