@@ -47,6 +47,11 @@ pub enum StoreError {
     /// revoked records cannot ground a current verification.
     #[error("evidence id '{0}' is revoked and cannot ground verification")]
     RevokedEvidence(String),
+    /// `verify` citing evidence that is `disputed`: a record under dispute
+    /// cannot ground a *new* verification (re-verify after the dispute
+    /// resolves). `unverified` evidence stays allowed.
+    #[error("evidence id '{0}' is disputed and cannot ground a new verification")]
+    DisputedEvidence(String),
     /// Self-claim promotion refused (spec: AI self-report alone never verifies).
     #[error("self-claim promotion refused: {0}")]
     SelfClaim(String),

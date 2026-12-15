@@ -114,6 +114,7 @@ mod tests {
             supersedes: None,
             superseded_by: None,
             verification: None,
+            effectiveness: None,
             body: String::new(),
         }
     }

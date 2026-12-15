@@ -429,3 +429,99 @@ fn malformed_input_handling() {
     assert!(response.get("result").is_some());
     session.close();
 }
+
+#[test]
+fn verified_decisions_excludes_dead_evidence() {
+    // KB-R11 (MCP surface): get_verified_decisions must not serve verified
+    // records whose evidence is dead; get_knowledge still returns them with
+    // the dead-evidence reason attached.
+    use kb_store::{Kind, NewRecord};
+    let root = test_root("dead-evidence");
+    let store = kb_store::Store::open(&root).unwrap();
+    let record = |id: &str, kind: Kind, body: &str| NewRecord {
+        id: id.to_string(),
+        kind,
+        title: format!("title {id}"),
+        project: "demo".to_string(),
+        tags: Vec::new(),
+        sources: Vec::new(),
+        issues: Vec::new(),
+        prs: Vec::new(),
+        commits: Vec::new(),
+        related: Vec::new(),
+        body: body.to_string(),
+    };
+    for (id, kind) in [
+        ("KB-D-EV-LIVE", Kind::Fact),
+        ("KB-D-EV-DEAD", Kind::Fact),
+        ("KB-D-LIVE", Kind::Decision),
+        ("KB-D-DEAD", Kind::Decision),
+    ] {
+        store
+            .add(record(id, kind, "shared decision context"), false)
+            .unwrap();
+    }
+    let verify = |store: &kb_store::Store, id: &str, evidence: &str| {
+        store
+            .verify(
+                id,
+                kb_store::VerifyRequest {
+                    method: "design-review".to_string(),
+                    evidence: vec![evidence.to_string()],
+                    verifier: None,
+                    note: None,
+                    if_generation: None,
+                    allow_secrets: false,
+                },
+            )
+            .unwrap()
+    };
+    verify(&store, "KB-D-LIVE", "KB-D-EV-LIVE");
+    verify(&store, "KB-D-DEAD", "KB-D-EV-DEAD");
+    store
+        .invalidate("KB-D-EV-DEAD", Some("retracted".to_string()), None, false)
+        .unwrap();
+
+    let mut session = Session::spawn(&root, false);
+    let decisions = session.call("get_verified_decisions", json!({}));
+    let decisions_value = Session::text(&decisions);
+    let ids: Vec<&str> = decisions_value
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r.get("id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["KB-D-LIVE"],
+        "dead-evidence decision leaked: {ids:?}"
+    );
+
+    // The excluded record is still reachable by ID, flagged ineffective
+    // with the dead-evidence reason (additive fields only).
+    let dead = session.call("get_knowledge", json!({"id": "KB-D-DEAD"}));
+    let dead = Session::text(&dead);
+    assert_eq!(dead.get("status"), Some(&json!("verified")));
+    let effectiveness = dead.get("effectiveness").expect("missing effectiveness");
+    assert_eq!(effectiveness.get("effective"), Some(&json!(false)));
+    let reason = effectiveness.get("reason").and_then(Value::as_str).unwrap();
+    assert!(reason.contains("KB-D-EV-DEAD"), "{reason}");
+
+    // search_knowledge demotes and flags the dead record the same way.
+    let search = session.call("search_knowledge", json!({"query": "shared decision"}));
+    let items = Session::text(&search);
+    let items = items.as_array().unwrap();
+    let flagged = items
+        .iter()
+        .find(|h| h.get("id") == Some(&json!("KB-D-DEAD")))
+        .expect("dead record missing from search");
+    assert_eq!(flagged.get("effective"), Some(&json!(false)));
+    assert!(
+        flagged
+            .get("effectiveness_reason")
+            .and_then(Value::as_str)
+            .is_some_and(|r| r.contains("KB-D-EV-DEAD")),
+        "{flagged}"
+    );
+    session.close();
+}

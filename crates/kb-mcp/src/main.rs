@@ -376,14 +376,22 @@ fn tool_search(store: &Store, args: &Map<String, Value>) -> Result<Value, String
         .iter()
         .take(limit)
         .map(|hit| {
-            serde_json::json!({
+            let mut item = serde_json::json!({
                 "id": hit.id,
                 "title": hit.title,
                 "kind": hit.kind.as_str(),
                 "status": hit.status.as_str(),
                 "sources": hit.sources,
                 "snippet": hit.snippet,
-            })
+                // Read-time effectiveness (KB-R11): ineffective verified
+                // hits are demoted in rank and flagged here with the
+                // dead-evidence reason.
+                "effective": hit.effective,
+            });
+            if let Some(reason) = &hit.effectiveness_reason {
+                item["effectiveness_reason"] = Value::String(reason.clone());
+            }
+            item
         })
         .collect();
     Ok(tool_ok(&Value::Array(items)))
@@ -577,8 +585,17 @@ fn tool_verified_decisions(store: &Store, args: &Map<String, Value>) -> Result<V
         .list(&filter)
         .map_err(|err| format!("list failed: {err}"))?;
     let limit = opt_limit(args)?;
+    // Limited-verified view (KB-R11): records whose evidence is dead are
+    // excluded — they must not be served as currently-valid verified.
+    // The dead-evidence reason stays available via get_knowledge on the ID.
     let items: Vec<Value> = records
         .iter()
+        .filter(|record| {
+            record
+                .effectiveness
+                .as_ref()
+                .map_or(true, |effectiveness| effectiveness.effective)
+        })
         .take(limit)
         .map(|record| serde_json::to_value(record).unwrap_or(Value::String(record.id.clone())))
         .collect();
