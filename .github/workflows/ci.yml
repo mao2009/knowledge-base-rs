@@ -1,0 +1,30 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: test
+        run: cargo test --workspace --all-features
+      - name: build
+        run: cargo build --workspace --release
+      - name: self-check (validate own knowledge base)
+        run: |
+          ./target/release/knowledge-base --kb . validate
+          ./target/release/knowledge-base --kb . verify-answers
+      - name: sample-check
+        run: |
+          ./target/release/knowledge-base --kb examples/sample-shipping validate
+          ./target/release/knowledge-base --kb examples/sample-shipping verify-answers

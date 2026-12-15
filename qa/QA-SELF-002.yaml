@@ -1,0 +1,8 @@
+id: QA-SELF-002
+question: explainは何を返し、何を返さないか
+required_evidence:
+  - SPEC-EXPLAIN-001
+  - RULE-NO-GUESS-001
+required_concepts:
+  - 根拠
+allow_speculation: false

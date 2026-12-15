@@ -1,0 +1,6 @@
+qa_id: QA-SELF-001
+evidence_cited:
+  - SPEC-CONTRACT-001
+  - RULE-SSOT-001
+claims_confirmed: true
+note: self-check regression record

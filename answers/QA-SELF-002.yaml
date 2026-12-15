@@ -1,0 +1,6 @@
+qa_id: QA-SELF-002
+evidence_cited:
+  - SPEC-EXPLAIN-001
+  - RULE-NO-GUESS-001
+claims_confirmed: true
+note: self-check regression record

@@ -1,0 +1,15 @@
+[package]
+name = "kb-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Knowledge integrity, evidence and spec-explainability validation engine"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+toml.workspace = true
+walkdir.workspace = true
+thiserror.workspace = true

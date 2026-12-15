@@ -1,0 +1,8 @@
+id: QA-SELF-001
+question: knowledge-contract.tomlは何を定めるか
+required_evidence:
+  - SPEC-CONTRACT-001
+  - RULE-SSOT-001
+required_concepts:
+  - 知識契約
+allow_speculation: false
