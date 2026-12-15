@@ -27,9 +27,10 @@
 
 ## 状態遷移（検証のみ・MVP）
 
-- 許可: `unverified -> verified | disputed | invalidated`, `disputed -> verified | invalidated`, `any-live -> superseded`（`superseded_by` 必須）
-- `-> verified` は `method` + `evidence[]`（1件以上・実在ID）必須。AI自己申告のみの昇格は拒否。
-- `verified`, `superseded`, `invalidated` からの通常 update は拒否（訂正は新規エントリ＋関連付け）。
+- 許可: `unverified -> verified | disputed | invalidated`, `disputed -> verified | invalidated`, `verified -> disputed | invalidated`（取消。KB-R06）, `any-live -> superseded`（`superseded_by` 必須）
+- `-> verified` は `method` + `evidence[]`（1件以上・実在ID）必須。AI自己申告のみの昇格は拒否。根拠は読込検証され、invalidated/superseded（および新規昇格では disputed）の根拠は拒否。
+- `verified`, `superseded`, `invalidated` からの通常 update は拒否（訂正は新規エントリ＋関連付け）。取消は状態遷移のみで本文は凍結維持、取消理由を記録する（verified の取消は理由必須）。
+- 通常 import は外部 Verified を Unverified に降格する（検証情報は参照データとして保持、generation は正規化）。`--trust-verified` は自前バックアップ専用の明示指定であり、暗号学的証明ではない。
 
 ## 同時更新（§7）
 
