@@ -1298,20 +1298,14 @@ fn r11_missing_evidence_deadens_verified_reads() {
     store.add(new_record("KB-MAIN"), false).unwrap();
     verify_with(&store, "KB-MAIN", &["KB-EV"]);
     assert!(effectiveness_of(&store.get("KB-MAIN").unwrap()).0);
-    // Bypass the API (verified records are frozen): rewrite the canonical
-    // file so it cites an evidence ID with no canonical file.
-    let path = root.join(".kb/knowledge/KB-MAIN.md");
-    let content = fs::read_to_string(&path).unwrap();
-    assert!(content.contains("evidence:"));
-    // The pinned block cites KB-EV; add a ghost alongside it.
-    fs::write(&path, content.replace("- KB-EV", "- KB-EV\n    - KB-GHOST")).unwrap();
+    // Bypass the API (verified records are frozen): remove the evidence
+    // canonical file so the cited ID has no backing record. Pins stay
+    // exact, so the reader reports the missing grounds (not pin skew).
+    fs::remove_file(root.join(".kb/knowledge/KB-EV.md")).unwrap();
     let ghosted = store.get("KB-MAIN").unwrap();
     let (effective, reason, _) = effectiveness_of(&ghosted);
     assert!(!effective, "{ghosted:?}");
-    assert!(
-        reason.as_deref().unwrap().contains("KB-GHOST"),
-        "{reason:?}"
-    );
+    assert!(reason.as_deref().unwrap().contains("KB-EV"), "{reason:?}");
     assert!(reason.unwrap().contains("missing"), "{ghosted:?}");
 }
 
@@ -1341,37 +1335,50 @@ fn r11_superseded_evidence_deadens_transitively() {
 }
 
 #[test]
-fn r11_evidence_cycle_cannot_hang_or_falsely_deaden() {
-    // KB-R11: mutually-citing verifications resolve via the visited-set
-    // guard (bounded depth) instead of recursing forever. Note the pins:
-    // verifying KB-BB mutates KB-BB, so KB-AA's earlier pin on KB-BB is
-    // genuinely stale (content changed) until KB-AA is re-verified — and
-    // re-verifying flips which side is stale. The guard only guarantees
-    // termination and no false *liveness* claims along the cyclic path.
+fn r11_evidence_cycle_cannot_hang_and_never_resolves_effective() {
+    // KB-R11/R21: mutually-citing verifications terminate via the
+    // visited-set guard instead of recursing forever, and a cycle never
+    // resolves effective along the cyclic path — the cutoff is
+    // conservative (unconfirmed). Note the pins: verifying KB-BB mutates
+    // KB-BB, so KB-AA's earlier pin on KB-BB is genuinely stale (content
+    // changed) until KB-AA is re-verified — and pin checks run on every
+    // edge even when the cutoff stops deeper recursion.
     let (_root, store) = init_store("r11-cycle");
     store.add(new_record("KB-AA"), false).unwrap();
     store.add(new_record("KB-BB"), false).unwrap();
     verify_with(&store, "KB-AA", &["KB-BB"]);
     verify_with(&store, "KB-BB", &["KB-AA"]);
-    // Both reads terminate (no hang); KB-BB is effective, KB-AA is stale
-    // exactly because its evidence changed after it was pinned.
-    let bb = store.get("KB-BB").unwrap();
-    assert!(effectiveness_of(&bb).0, "{bb:?}");
-    let aa = store.get("KB-AA").unwrap();
-    let (effective, reason, _) = effectiveness_of(&aa);
-    assert!(!effective, "{aa:?}");
-    assert!(
-        reason.unwrap().contains("changed since verification"),
-        "{aa:?}"
-    );
-    // Re-verifying KB-AA restores it; KB-BB stays effective because pin
-    // refreshes only touch `verification` (excluded from the content
-    // hash), so refreshing pins never cascades into new staleness.
+    // Both reads terminate (no hang) and both are ineffective: each side's
+    // pin on the other predates the other's verification mutation.
+    for id in ["KB-AA", "KB-BB"] {
+        let record = store.get(id).unwrap();
+        assert_eq!(record.status, Status::Verified);
+        let (effective, reason, _) = effectiveness_of(&record);
+        assert!(!effective, "{id}: {record:?}");
+        assert!(
+            reason.unwrap().contains("changed since verification"),
+            "{id}: {record:?}"
+        );
+    }
+    // Re-verifying KB-AA refreshes its pins, so the staleness is gone —
+    // but the cycle itself still cannot resolve effective: the cutoff
+    // reports the cyclic path as unconfirmed rather than servable.
+    // Re-verify touches only `verification`/bookkeeping (excluded from
+    // the content hash), so refreshing pins never cascades new staleness.
     verify_with(&store, "KB-AA", &["KB-BB"]);
-    assert!(effectiveness_of(&store.get("KB-AA").unwrap()).0);
-    assert!(effectiveness_of(&store.get("KB-BB").unwrap()).0);
+    for id in ["KB-AA", "KB-BB"] {
+        let record = store.get(id).unwrap();
+        assert_eq!(record.status, Status::Verified);
+        let (effective, reason, _) = effectiveness_of(&record);
+        assert!(!effective, "{id}: {record:?}");
+        let reason = reason.expect("dead record needs a reason");
+        assert!(reason.contains("cycle"), "{id}: {reason}");
+        assert!(reason.contains("unconfirmed"), "{id}: {reason}");
+    }
     let hits = store.search(&SearchQuery::default()).unwrap();
-    assert!(hits.iter().any(|h| h.id == "KB-AA" && h.effective));
+    for hit in hits.iter().filter(|h| h.id == "KB-AA" || h.id == "KB-BB") {
+        assert!(!hit.effective, "{hit:?}");
+    }
 }
 
 #[test]
@@ -1552,12 +1559,12 @@ fn disputed_evidence_is_refused_for_new_verify_promotions() {
 }
 
 #[test]
-fn disputed_evidence_flagged_by_validate_but_live_for_reads() {
-    // Unification: validate reports verified records grounded on disputed
-    // evidence (re-verify after the dispute resolves), while reads stay
-    // servable because dispute is non-terminal (KB-R11 dead list is
-    // invalidated/superseded/missing only).
-    let (_root, store) = init_store("disputed-validate");
+fn disputed_evidence_flagged_by_validate_and_dead_for_reads() {
+    // KB-R19 unification: validate reports verified records grounded on
+    // disputed evidence (re-verify after the dispute resolves), and reads
+    // now deaden too — disputed grounds are unconfirmed, so they yield
+    // ineffective (canonical status stays Verified; no mutation).
+    let (root, store) = init_store("disputed-validate");
     store.add(new_record("KB-EV"), false).unwrap();
     store.add(new_record("KB-MAIN"), false).unwrap();
     verify_with(&store, "KB-MAIN", &["KB-EV"]);
@@ -1576,10 +1583,20 @@ fn disputed_evidence_flagged_by_validate_but_live_for_reads() {
         "{report:?}"
     );
 
-    // Reads still serve the record as verified (effective).
+    // Reads deaden the record: ineffective with a disputed reason, while
+    // the canonical status stays Verified and no read-time state persists.
     let main = store.get("KB-MAIN").unwrap();
+    assert_eq!(main.status, Status::Verified);
     let (effective, reason, _) = effectiveness_of(&main);
-    assert!(effective, "{reason:?}");
+    assert!(!effective, "{main:?}");
+    let reason = reason.expect("dead record needs a reason");
+    assert!(reason.contains("KB-EV"), "{reason}");
+    assert!(reason.contains("disputed"), "{reason}");
+    let content = fs::read_to_string(root.join(".kb/knowledge/KB-MAIN.md")).unwrap();
+    assert!(
+        !content.contains("effectiveness"),
+        "reads must not persist state"
+    );
 }
 // ---------- KB-R13: trust-verified evidence acceptance ----------
 
@@ -2203,4 +2220,163 @@ fn import_invalid_id_errors_never_echo() {
     assert_eq!(report.errors.len(), 1, "{report:?}");
     assert!(report.errors[0].contains("<invalid id>"), "{report:?}");
     assert!(!report.errors[0].contains("ghp_deadbeef123"), "{report:?}");
+}
+
+#[test]
+fn r19_disputed_evidence_deadens_verified_reads() {
+    // KB-R19: disputed grounds yield ineffective on get/list/search with
+    // no canonical mutation, while unverified grounds stay usable.
+    let (_root, store) = init_store("r19-disputed-reads");
+    store.add(new_record("KB-EV-DISP"), false).unwrap();
+    store.add(new_record("KB-EV-OK"), false).unwrap();
+    store.add(new_record("KB-DOOMED"), false).unwrap();
+    store.add(new_record("KB-LIVE"), false).unwrap();
+    verify_with(&store, "KB-DOOMED", &["KB-EV-DISP"]);
+    verify_with(&store, "KB-LIVE", &["KB-EV-OK"]);
+    assert!(effectiveness_of(&store.get("KB-DOOMED").unwrap()).0);
+    store
+        .dispute(
+            "KB-EV-DISP",
+            Some("under investigation".to_string()),
+            None,
+            false,
+        )
+        .unwrap();
+
+    // get() deadens with a disputed reason; canonical status untouched.
+    let doomed = store.get("KB-DOOMED").unwrap();
+    assert_eq!(doomed.status, Status::Verified);
+    let (effective, reason, _) = effectiveness_of(&doomed);
+    assert!(!effective, "{doomed:?}");
+    let reason = reason.expect("dead record needs a reason");
+    assert!(reason.contains("KB-EV-DISP"), "{reason}");
+    assert!(reason.contains("disputed"), "{reason}");
+    // Unverified grounds stay usable.
+    assert!(effectiveness_of(&store.get("KB-LIVE").unwrap()).0);
+
+    // list() carries the same flags.
+    let listed = store.list(&ListFilter::default()).unwrap();
+    assert!(!effectiveness_of(listed.iter().find(|r| r.id == "KB-DOOMED").unwrap()).0);
+    assert!(effectiveness_of(listed.iter().find(|r| r.id == "KB-LIVE").unwrap()).0);
+
+    // search() demotes the ineffective verified hit below live verified.
+    let hits = store.search(&SearchQuery::default()).unwrap();
+    let pos = |id: &str| hits.iter().position(|h| h.id == id).unwrap();
+    assert!(pos("KB-LIVE") < pos("KB-DOOMED"), "{hits:?}");
+    let hit = hits.iter().find(|h| h.id == "KB-DOOMED").unwrap();
+    assert_eq!(hit.status, Status::Verified);
+    assert!(!hit.effective);
+    assert!(hit
+        .effectiveness_reason
+        .as_deref()
+        .unwrap()
+        .contains("disputed"));
+}
+
+#[test]
+fn r20_deep_chain_cutoff_is_ineffective_with_explicit_reason() {
+    // KB-R20: a chain past the depth-32 cutoff resolves ineffective with
+    // an explicit reason and no status change; short chains are unaffected.
+    let (_root, store) = init_store("r20-depth");
+    store.add(new_record("KB-BASE"), false).unwrap();
+    // Short chain first: BASE <- S1 <- S2 <- TOP-SHORT stays effective.
+    for id in ["KB-S1", "KB-S2", "KB-TOP-SHORT"] {
+        store.add(new_record(id), false).unwrap();
+    }
+    verify_with(&store, "KB-S1", &["KB-BASE"]);
+    verify_with(&store, "KB-S2", &["KB-S1"]);
+    verify_with(&store, "KB-TOP-SHORT", &["KB-S2"]);
+    assert!(effectiveness_of(&store.get("KB-TOP-SHORT").unwrap()).0);
+
+    // Long chain: verify bottom-up so every pin captures final content
+    // (verify only touches method/evidence/verification bookkeeping of
+    // the record itself, never the content of its evidence).
+    const LINKS: usize = 36;
+    for i in 0..LINKS {
+        store
+            .add(new_record(&format!("KB-D{i:02}")), false)
+            .unwrap();
+    }
+    let mut below = "KB-BASE".to_string();
+    for i in (0..LINKS).rev() {
+        let id = format!("KB-D{i:02}");
+        verify_with(&store, &id, &[below.as_str()]);
+        below = id;
+    }
+    store.add(new_record("KB-TOP-DEEP"), false).unwrap();
+    verify_with(&store, "KB-TOP-DEEP", &[below.as_str()]);
+
+    let deep = store.get("KB-TOP-DEEP").unwrap();
+    assert_eq!(deep.status, Status::Verified);
+    let (effective, reason, _) = effectiveness_of(&deep);
+    assert!(!effective, "{deep:?}");
+    let reason = reason.expect("dead record needs a reason");
+    assert!(
+        reason.contains("depth limit, unverified beyond"),
+        "{reason}"
+    );
+    // Canonical status is untouched by the cutoff.
+    assert_eq!(store.get("KB-TOP-DEEP").unwrap().status, Status::Verified);
+}
+
+#[test]
+fn r22_pin_set_completeness_enforced_on_reads() {
+    // KB-R22: Some(pins) with a missing pin deadens readers; an intact
+    // pin set survives a trust-verified import with generation skew
+    // (hash is identity) and stays effective.
+    let (_root, store) = init_store("r22-pins-src");
+    store.add(new_record("KB-E1"), false).unwrap();
+    store.add(new_record("KB-E2"), false).unwrap();
+    store.add(new_record("KB-MAIN"), false).unwrap();
+    verify_with(&store, "KB-MAIN", &["KB-E1", "KB-E2"]);
+    // Same-content update bumps generation without changing the hash, so
+    // the stored generation skews from the pin while identity holds.
+    let body = store.get("KB-E1").unwrap().body.clone();
+    store
+        .update(
+            "KB-E1",
+            UpdateRequest {
+                body: Some(body),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+    assert!(effectiveness_of(&store.get("KB-MAIN").unwrap()).0);
+
+    let payload: Vec<serde_json::Value> =
+        serde_json::from_str(&store.export_json().unwrap()).unwrap();
+    // Intact payload: trust-verified import stays effective despite the
+    // import resetting generations (hash is identity).
+    let (_root2, store2) = init_store("r22-pins-intact");
+    let report = store2
+        .import_json(&serde_json::to_string(&payload).unwrap(), false, true)
+        .unwrap();
+    assert!(report.is_ok(), "{report:?}");
+    assert!(effectiveness_of(&store2.get("KB-MAIN").unwrap()).0);
+
+    // Drop KB-E2's pin: the reader must refuse with a pin-set reason.
+    let mut tampered = payload.clone();
+    for entry in &mut tampered {
+        if entry["id"] == serde_json::Value::String("KB-MAIN".to_string()) {
+            let pins = entry["verification"]["evidence_pins"]
+                .as_array_mut()
+                .unwrap();
+            assert_eq!(pins.len(), 2);
+            pins.retain(|pin| pin["id"] != serde_json::Value::String("KB-E2".to_string()));
+        }
+    }
+    let (_root3, store3) = init_store("r22-pins-tampered");
+    let report = store3
+        .import_json(&serde_json::to_string(&tampered).unwrap(), false, true)
+        .unwrap();
+    assert!(report.is_ok(), "{report:?}");
+    let main = store3.get("KB-MAIN").unwrap();
+    assert_eq!(main.status, Status::Verified);
+    let (effective, reason, legacy) = effectiveness_of(&main);
+    assert!(!effective, "{main:?}");
+    assert!(!legacy, "tampered record still carries pins");
+    let reason = reason.expect("dead record needs a reason");
+    assert!(reason.contains("KB-E2"), "{reason}");
+    assert!(reason.contains("no verification pin"), "{reason}");
 }

@@ -193,7 +193,8 @@ pub struct EvidencePin {
 pub struct Effectiveness {
     /// False when the record must not be served as currently-valid
     /// `verified` (dead evidence: missing / invalidated / superseded /
-    /// changed since verification).
+    /// disputed / changed since verification / incomplete pin set /
+    /// depth or cycle cutoff leaving the grounds unconfirmed).
     #[serde(default)]
     pub effective: bool,
     /// Machine-readable dead-evidence reason; present only when

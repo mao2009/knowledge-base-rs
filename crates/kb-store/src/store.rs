@@ -8,7 +8,7 @@
 //! Every mutation holds the lock, checks the `generation` counter, and
 //! writes through a temp file + rename so readers never see a torn file.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -1402,22 +1402,25 @@ fn check_generation(record: &Record, if_generation: Option<u64>) -> Result<(), S
 
 /// Maximum evidence-chain depth for effectiveness resolution (KB-R11).
 ///
-/// Chains deeper than this are treated as effective (no evidence of
-/// deadness seen within the bound); the bound only stops pathological or
-/// adversarial graphs, since every hop re-reads from the same map.
+/// Chains deeper than this never resolve effective (KB-R20): the subtree
+/// beyond the bound is unconfirmed, so readers stay conservative. The bound
+/// only stops pathological or adversarial graphs, since every hop re-reads
+/// from the same map.
 const MAX_EFFECTIVENESS_DEPTH: usize = 32;
 
 /// Read-time effectiveness of a `verified` record (KB-R11).
 ///
 /// Pure recomputation over `all` (no cache, no writes): a verified record
 /// is effective only while every cited evidence record is present, live
-/// (`invalidated`/`superseded` deaden; `disputed` stays servable because
-/// dispute is non-terminal), transitively effective, and — when verify-time
-/// pins exist — content-identical to the pin (KB-R12). Records verified
-/// before pinning fall back to the live-status check and report
-/// `legacy: true`. Reference cycles resolve as effective along the cyclic
-/// path (visited set), so mutually-citing verifications cannot hang or
-/// falsely deaden each other.
+/// (`invalidated`/`superseded`/`disputed` deaden per KB-R11/R19;
+/// `unverified` stays usable so promotion never becomes a verified-only
+/// circularity), transitively effective, and — when verify-time pins exist
+/// — covered by an exact pin set (one pin per evidence ID, no duplicates
+/// or extras) whose content hash still matches (KB-R12/KB-R22). Records
+/// verified before pinning fall back to the live-status check and report
+/// `legacy: true`. Reference cycles and the depth bound never resolve
+/// effective: a cutoff means the subtree beyond is unconfirmed, so readers
+/// stay conservative (KB-R20/R21).
 fn assess_effectiveness(record: &Record, all: &BTreeMap<String, Record>) -> Effectiveness {
     debug_assert_eq!(record.status, Status::Verified);
     let mut visiting = Vec::new();
@@ -1461,10 +1464,35 @@ fn check_evidence_inner(
     visiting: &mut Vec<String>,
     depth: usize,
 ) -> Option<String> {
-    let pins: BTreeMap<&str, &EvidencePin> = record
+    // Pin-set completeness (KB-R22/KB-R12): a present pin set must
+    // correspond exactly to the cited evidence — one pin per evidence ID,
+    // no duplicates, no extras. Generation skew alone is ignored (the
+    // content hash is the identity across export/import roundtrips, where
+    // import resets generations); a missing pin or hash mismatch deadens.
+    // Legacy records (pins absent) skip this and fall back to the
+    // live-status check below.
+    let pin_list: Option<&[EvidencePin]> = record
         .verification
         .as_ref()
-        .and_then(|v| v.evidence_pins.as_deref())
+        .and_then(|v| v.evidence_pins.as_deref());
+    if let Some(pin_list) = pin_list {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for pin in pin_list {
+            if !seen.insert(pin.id.as_str()) {
+                return Some(format!(
+                    "duplicate verification pin for '{}' (cited by '{}') (re-verify to restore validity)",
+                    pin.id, record.id
+                ));
+            }
+            if !record.evidence.iter().any(|e| e == &pin.id) {
+                return Some(format!(
+                    "verification pins '{}' which '{}' does not cite (re-verify to restore validity)",
+                    pin.id, record.id
+                ));
+            }
+        }
+    }
+    let pins: BTreeMap<&str, &EvidencePin> = pin_list
         .unwrap_or_default()
         .iter()
         .map(|pin| (pin.id.as_str(), pin))
@@ -1476,43 +1504,64 @@ fn check_evidence_inner(
                 record.id
             ));
         };
+        // Revoked or disputed grounds deaden readers (KB-R11/R19):
+        // `invalidated`/`superseded` are terminal revocations, and a
+        // dispute means the grounds are currently unconfirmed. Unverified
+        // evidence stays usable so promotion never becomes a
+        // verified-only circularity. No canonical mutation: this only
+        // affects the read-time assessment.
         match evidence.status {
-            Status::Invalidated | Status::Superseded => {
+            Status::Invalidated | Status::Superseded | Status::Disputed => {
                 return Some(format!(
                     "evidence '{evidence_id}' is {} (cited by '{}')",
                     evidence.status.as_str(),
                     record.id
                 ));
             }
-            // Disputed evidence stays servable for reads: dispute is
-            // non-terminal (it can still return to verified), so unlike
-            // revocation it never deadens current readers. It cannot
-            // ground NEW verifications (see Store::verify).
-            Status::Disputed | Status::Unverified => {}
-            Status::Verified => {
-                if visiting.contains(evidence_id) || depth >= MAX_EFFECTIVENESS_DEPTH {
-                    // Cycle or bound reached: no deadness observed along
-                    // this path, so stay servable rather than hang or
-                    // falsely deaden mutually-citing verifications.
-                    continue;
-                }
-                if let Some(inner) = check_evidence(evidence, all, visiting, depth + 1) {
-                    return Some(format!(
-                        "evidence '{evidence_id}' is not currently effective: {inner}"
-                    ));
-                }
-            }
+            Status::Unverified | Status::Verified => {}
         }
-        // Pin check (KB-R12): the content hash is the real identity — a
-        // generation skew alone (e.g. import resetting generation to 0)
-        // stays effective while the content is identical. A hash mismatch
-        // means the evidence changed since verification: re-verify.
-        if let Some(pin) = pins.get(evidence_id.as_str()) {
+        // Pin checks run on every edge (KB-R21), even when the depth/cycle
+        // cutoff below stops deeper recursion: presence, then identity.
+        if pin_list.is_some() {
+            let Some(pin) = pins.get(evidence_id.as_str()) else {
+                return Some(format!(
+                    "evidence '{evidence_id}' has no verification pin (cited by '{}') (re-verify to restore validity)",
+                    record.id
+                ));
+            };
+            // Pin check (KB-R12): the content hash is the real identity — a
+            // generation skew alone (e.g. import resetting generation to 0)
+            // stays effective while the content is identical. A hash mismatch
+            // means the evidence changed since verification: re-verify.
             let current = content_hash(evidence);
             if pin.content_hash != current {
                 return Some(format!(
                     "evidence '{evidence_id}' changed since verification of '{}' (re-verify to restore validity)",
                     record.id
+                ));
+            }
+        }
+        // Transitive resolution (KB-R11/R20/R21): verified evidence must
+        // itself be effective. The bound and the cycle guard stop
+        // pathological graphs from hanging; a cutoff never resolves
+        // effective — the subtree beyond is unconfirmed, so the reader is
+        // conservative (ineffective) rather than servable by default.
+        if evidence.status == Status::Verified {
+            if visiting.contains(evidence_id) {
+                return Some(format!(
+                    "evidence '{evidence_id}' is part of a reference cycle (cited by '{}'): effectiveness unconfirmed",
+                    record.id
+                ));
+            }
+            if depth >= MAX_EFFECTIVENESS_DEPTH {
+                return Some(format!(
+                    "evidence '{evidence_id}' exceeds depth limit, unverified beyond (cited by '{}')",
+                    record.id
+                ));
+            }
+            if let Some(inner) = check_evidence(evidence, all, visiting, depth + 1) {
+                return Some(format!(
+                    "evidence '{evidence_id}' is not currently effective: {inner}"
                 ));
             }
         }
@@ -1627,4 +1676,385 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
         return Err(StoreError::Io(err));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod effectiveness_tests {
+    //! Read-path effectiveness matrix (KB-R19..R22). These tests build the
+    //! evidence map in memory and call [`assess_effectiveness`] directly,
+    //! so every row of the status table plus the depth/cycle/pin rules is
+    //! pinned without store I/O.
+    use super::*;
+
+    fn test_record(id: &str, status: Status, evidence: &[&str]) -> Record {
+        Record {
+            id: id.to_string(),
+            kind: Kind::Fact,
+            title: format!("Title {id}"),
+            status,
+            project: "p".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+            schema_version: CURRENT_SCHEMA_VERSION,
+            generation: 0,
+            tags: vec![],
+            sources: vec![],
+            issues: vec![],
+            prs: vec![],
+            commits: vec![],
+            method: (status == Status::Verified).then(|| "lab-notebook".to_string()),
+            evidence: evidence.iter().map(|s| s.to_string()).collect(),
+            related: vec![],
+            supersedes: None,
+            superseded_by: None,
+            verification: None,
+            effectiveness: None,
+            body: format!("Body {id}"),
+        }
+    }
+
+    /// Attach fresh `(id, generation, content-hash)` pins for every cited
+    /// evidence ID, based on the current map content.
+    fn attach_fresh_pins(all: &mut BTreeMap<String, Record>, id: &str) {
+        let evidence_ids: Vec<String> = all[id].evidence.clone();
+        let pins: Vec<EvidencePin> = evidence_ids
+            .iter()
+            .map(|eid| {
+                let evidence = &all[eid.as_str()];
+                EvidencePin {
+                    id: eid.clone(),
+                    generation: evidence.generation,
+                    content_hash: content_hash(evidence),
+                }
+            })
+            .collect();
+        all.get_mut(id).unwrap().verification = Some(Verification {
+            method: "lab-notebook".to_string(),
+            verifier: None,
+            verified_at: None,
+            note: None,
+            evidence_pins: Some(pins),
+        });
+    }
+
+    fn assess(all: &BTreeMap<String, Record>, id: &str) -> Effectiveness {
+        assess_effectiveness(&all[id], all)
+    }
+
+    /// Verified TOP over one evidence record with `status`; pins fresh.
+    fn single_edge(evidence_status: Status) -> (BTreeMap<String, Record>, String) {
+        let mut all = BTreeMap::new();
+        all.insert(
+            "KB-EV".to_string(),
+            test_record("KB-EV", evidence_status, &[]),
+        );
+        all.insert(
+            "KB-TOP".to_string(),
+            test_record("KB-TOP", Status::Verified, &["KB-EV"]),
+        );
+        attach_fresh_pins(&mut all, "KB-TOP");
+        (all, "KB-TOP".to_string())
+    }
+
+    #[test]
+    fn r19_disputed_evidence_deadens_reads() {
+        // KB-R19: disputed grounds yield ineffective reads; unverified
+        // grounds stay usable (no verified-only circularity).
+        let (all, top) = single_edge(Status::Disputed);
+        let eff = assess(&all, &top);
+        assert!(!eff.effective, "{eff:?}");
+        let reason = eff.reason.expect("dead record needs a reason");
+        assert!(reason.contains("KB-EV"), "{reason}");
+        assert!(reason.contains("disputed"), "{reason}");
+
+        let (all, top) = single_edge(Status::Unverified);
+        let eff = assess(&all, &top);
+        assert!(eff.effective, "{eff:?}");
+    }
+
+    #[test]
+    fn r19_revoked_and_missing_evidence_table() {
+        // KB-R19 status table: revoked (invalidated/superseded) and
+        // missing grounds are ineffective; verified-live grounds usable.
+        for status in [Status::Invalidated, Status::Superseded] {
+            let (all, top) = single_edge(status);
+            let eff = assess(&all, &top);
+            assert!(!eff.effective, "{status:?}: {eff:?}");
+        }
+        let mut all = BTreeMap::new();
+        all.insert(
+            "KB-TOP".to_string(),
+            test_record("KB-TOP", Status::Verified, &["KB-GHOST"]),
+        );
+        // Legacy pins (None): the existence check fires before any pin
+        // logic, reporting the missing grounds.
+        all.get_mut("KB-TOP").unwrap().verification = Some(Verification {
+            method: "lab-notebook".to_string(),
+            verifier: None,
+            verified_at: None,
+            note: None,
+            evidence_pins: None,
+        });
+        let eff = assess(&all, "KB-TOP");
+        assert!(!eff.effective, "{eff:?}");
+        assert!(eff.reason.unwrap().contains("missing"));
+
+        // Verified evidence that is itself live stays usable.
+        let mut all = BTreeMap::new();
+        all.insert(
+            "KB-BASE".to_string(),
+            test_record("KB-BASE", Status::Unverified, &[]),
+        );
+        all.insert(
+            "KB-MID".to_string(),
+            test_record("KB-MID", Status::Verified, &["KB-BASE"]),
+        );
+        all.insert(
+            "KB-TOP".to_string(),
+            test_record("KB-TOP", Status::Verified, &["KB-MID"]),
+        );
+        attach_fresh_pins(&mut all, "KB-MID");
+        attach_fresh_pins(&mut all, "KB-TOP");
+        assert!(assess(&all, "KB-TOP").effective);
+    }
+
+    /// Chain of `links` verified records over an unverified base, plus a
+    /// verified TOP above them; every pin fresh.
+    fn deep_chain(links: usize) -> (BTreeMap<String, Record>, String) {
+        let mut all = BTreeMap::new();
+        all.insert(
+            "KB-BASE".to_string(),
+            test_record("KB-BASE", Status::Unverified, &[]),
+        );
+        let mut below = "KB-BASE".to_string();
+        for i in (0..links).rev() {
+            let id = format!("KB-C{i:02}");
+            all.insert(
+                id.clone(),
+                test_record(&id, Status::Verified, &[below.as_str()]),
+            );
+            below = id;
+        }
+        all.insert(
+            "KB-TOP".to_string(),
+            test_record("KB-TOP", Status::Verified, &[below.as_str()]),
+        );
+        let ids: Vec<String> = all
+            .iter()
+            .filter(|(_, r)| r.status == Status::Verified)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in &ids {
+            attach_fresh_pins(&mut all, id);
+        }
+        (all, "KB-TOP".to_string())
+    }
+
+    #[test]
+    fn r20_depth_cutoff_is_ineffective() {
+        // KB-R20: chains within the bound stay effective; a chain past
+        // the depth-32 cutoff resolves ineffective (never effective by
+        // default) with an explicit reason, without touching status.
+        let (all, top) = deep_chain(4);
+        assert!(assess(&all, &top).effective);
+
+        let (all, top) = deep_chain(40);
+        assert_eq!(all[&top].status, Status::Verified);
+        let eff = assess(&all, &top);
+        assert!(!eff.effective, "{eff:?}");
+        let reason = eff.reason.expect("dead record needs a reason");
+        assert!(
+            reason.contains("depth limit, unverified beyond"),
+            "{reason}"
+        );
+        assert_eq!(all[&top].status, Status::Verified);
+    }
+
+    #[test]
+    fn r21_cycle_never_resolves_effective() {
+        // KB-R21: a reference cycle terminates and never resolves
+        // effective along the cyclic path; the cutoff is conservative
+        // (unconfirmed).
+        let mut all = BTreeMap::new();
+        all.insert(
+            "KB-AA".to_string(),
+            test_record("KB-AA", Status::Verified, &["KB-BB"]),
+        );
+        all.insert(
+            "KB-BB".to_string(),
+            test_record("KB-BB", Status::Verified, &["KB-AA"]),
+        );
+        attach_fresh_pins(&mut all, "KB-AA");
+        attach_fresh_pins(&mut all, "KB-BB");
+        for id in ["KB-AA", "KB-BB"] {
+            let eff = assess(&all, id);
+            assert!(!eff.effective, "{id}: {eff:?}");
+            let reason = eff.reason.expect("dead record needs a reason");
+            assert!(reason.contains("cycle"), "{id}: {reason}");
+            assert!(reason.contains("unconfirmed"), "{id}: {reason}");
+        }
+    }
+
+    #[test]
+    fn r21_pin_checks_run_despite_cycle_cutoff() {
+        // KB-R21: pin presence/match/hash run on every edge even when the
+        // cycle cutoff stops deeper recursion — a stale pin on a cyclic
+        // edge reports the content change, not the cycle.
+        let mut all = BTreeMap::new();
+        all.insert(
+            "KB-AA".to_string(),
+            test_record("KB-AA", Status::Verified, &["KB-BB"]),
+        );
+        all.insert(
+            "KB-BB".to_string(),
+            test_record("KB-BB", Status::Verified, &["KB-AA"]),
+        );
+        attach_fresh_pins(&mut all, "KB-AA");
+        attach_fresh_pins(&mut all, "KB-BB");
+        // Mutate BB's content after AA pinned it (in-memory only).
+        all.get_mut("KB-BB").unwrap().body = "Rewritten body.".to_string();
+        let eff = assess(&all, "KB-AA");
+        assert!(!eff.effective, "{eff:?}");
+        let reason = eff.reason.expect("dead record needs a reason");
+        assert!(reason.contains("changed since verification"), "{reason}");
+    }
+
+    #[test]
+    fn r22_pin_set_must_match_evidence_exactly() {
+        // KB-R22: Some(pins) requires exact ID correspondence — a missing
+        // pin, an extra pin, or a duplicate pin each deaden the reader.
+        let mut base = BTreeMap::new();
+        base.insert(
+            "KB-E1".to_string(),
+            test_record("KB-E1", Status::Unverified, &[]),
+        );
+        base.insert(
+            "KB-E2".to_string(),
+            test_record("KB-E2", Status::Unverified, &[]),
+        );
+        base.insert(
+            "KB-TOP".to_string(),
+            test_record("KB-TOP", Status::Verified, &["KB-E1", "KB-E2"]),
+        );
+
+        // Missing pin for KB-E2.
+        let mut all = base.clone();
+        attach_fresh_pins(&mut all, "KB-TOP");
+        all.get_mut("KB-TOP")
+            .unwrap()
+            .verification
+            .as_mut()
+            .unwrap()
+            .evidence_pins
+            .as_mut()
+            .unwrap()
+            .retain(|pin| pin.id != "KB-E2");
+        let eff = assess(&all, "KB-TOP");
+        assert!(!eff.effective, "{eff:?}");
+        assert!(eff.reason.unwrap().contains("no verification pin"));
+
+        // Extra pin for an ID the record does not cite.
+        let mut all = base.clone();
+        attach_fresh_pins(&mut all, "KB-TOP");
+        let ghost = EvidencePin {
+            id: "KB-GHOST".to_string(),
+            generation: 0,
+            content_hash: "00".to_string(),
+        };
+        all.get_mut("KB-TOP")
+            .unwrap()
+            .verification
+            .as_mut()
+            .unwrap()
+            .evidence_pins
+            .as_mut()
+            .unwrap()
+            .push(ghost);
+        let eff = assess(&all, "KB-TOP");
+        assert!(!eff.effective, "{eff:?}");
+        assert!(eff.reason.unwrap().contains("does not cite"));
+
+        // Duplicate pin for KB-E1.
+        let mut all = base.clone();
+        attach_fresh_pins(&mut all, "KB-TOP");
+        let dupe = all["KB-TOP"]
+            .verification
+            .as_ref()
+            .unwrap()
+            .evidence_pins
+            .as_ref()
+            .unwrap()[0]
+            .clone();
+        all.get_mut("KB-TOP")
+            .unwrap()
+            .verification
+            .as_mut()
+            .unwrap()
+            .evidence_pins
+            .as_mut()
+            .unwrap()
+            .push(dupe);
+        let eff = assess(&all, "KB-TOP");
+        assert!(!eff.effective, "{eff:?}");
+        assert!(eff.reason.unwrap().contains("duplicate"));
+
+        // Exact set stays effective.
+        let mut all = base.clone();
+        attach_fresh_pins(&mut all, "KB-TOP");
+        assert!(assess(&all, "KB-TOP").effective);
+    }
+
+    #[test]
+    fn r22_generation_skew_with_same_hash_stays_effective() {
+        // KB-R22 compat: generation is not identity (import resets it);
+        // the content hash alone decides pin match.
+        let (all, _) = single_edge(Status::Unverified);
+        let mut skewed = all.clone();
+        skewed.get_mut("KB-EV").unwrap().generation += 5;
+        skewed.get_mut("KB-TOP").unwrap().generation += 3;
+        assert!(assess(&skewed, "KB-TOP").effective);
+    }
+
+    #[test]
+    fn r22_legacy_records_keep_flag_and_follow_r19_r20() {
+        // KB-R22 legacy (pins None): live-status fallback with
+        // legacy:true, still subject to R19 (disputed) and R20 (depth).
+        let (mut all, top) = single_edge(Status::Unverified);
+        all.get_mut(&top)
+            .unwrap()
+            .verification
+            .as_mut()
+            .unwrap()
+            .evidence_pins = None;
+        let eff = assess(&all, &top);
+        assert!(eff.effective, "{eff:?}");
+        assert!(eff.legacy, "pin-less verification must report legacy");
+
+        let (mut all, top) = single_edge(Status::Disputed);
+        all.get_mut(&top)
+            .unwrap()
+            .verification
+            .as_mut()
+            .unwrap()
+            .evidence_pins = None;
+        let eff = assess(&all, &top);
+        assert!(!eff.effective, "{eff:?}");
+        assert!(eff.legacy);
+        assert!(eff.reason.unwrap().contains("disputed"));
+
+        let (mut all, top) = deep_chain(40);
+        all.get_mut(&top)
+            .unwrap()
+            .verification
+            .as_mut()
+            .unwrap()
+            .evidence_pins = None;
+        let eff = assess(&all, &top);
+        assert!(!eff.effective, "{eff:?}");
+        assert!(eff.legacy);
+        assert!(eff
+            .reason
+            .unwrap()
+            .contains("depth limit, unverified beyond"));
+    }
 }
