@@ -736,14 +736,22 @@ fn import_demotes_verified_unless_trusted() {
     assert_eq!(old.superseded_by.as_deref(), Some("KB-NEW"));
     assert!(store2.validate().unwrap().is_ok());
 
-    // Trusted restore (own backups only): `verified` is preserved.
+    // Trusted restore (own backups only): `verified` is preserved only
+    // when its evidence still rests on live grounds (KB-R13): here KB-EV is
+    // disputed, so KB-001 is refused while the rest imports, leaving no
+    // dangling dependents behind.
     let (_root3, store3) = init_store("import-trusted");
     let report = store3.import_json(&payload, false, true).unwrap();
-    assert!(report.is_ok(), "{report:?}");
-    let restored = store3.get("KB-001").unwrap();
-    assert_eq!(restored.status, Status::Verified);
-    assert_eq!(restored.generation, 0);
-    assert_eq!(restored.method.as_deref(), Some("hardware-manual"));
+    assert!(!report.is_ok(), "{report:?}");
+    assert_eq!(report.imported, 3, "{report:?}");
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    assert!(
+        report.errors[0].contains("KB-001") && report.errors[0].contains("disputed"),
+        "{report:?}"
+    );
+    assert!(store3.get("KB-001").is_err());
+    assert_eq!(store3.get("KB-EV").unwrap().status, Status::Disputed);
+    assert!(store3.validate().unwrap().is_ok(), "{report:?}");
 }
 
 #[test]
@@ -1198,4 +1206,361 @@ fn id_reference_fields_reject_free_text() {
     assert_eq!(report.imported, 1, "{report:?}");
     assert_eq!(report.errors.len(), 1, "{report:?}");
     assert!(report.errors[0].contains("invalid reference"), "{report:?}");
+}
+
+// ---------- KB-R13: trust-verified evidence acceptance ----------
+
+fn record_json(store: &Store, id: &str) -> serde_json::Value {
+    serde_json::to_value(store.get(id).unwrap()).unwrap()
+}
+
+fn verified_json_like(
+    template: &serde_json::Value,
+    id: &str,
+    evidence: &[&str],
+) -> serde_json::Value {
+    let mut record = template.clone();
+    record["id"] = serde_json::Value::String(id.to_string());
+    record["evidence"] = serde_json::Value::Array(
+        evidence
+            .iter()
+            .map(|e| serde_json::Value::String(e.to_string()))
+            .collect(),
+    );
+    record
+}
+
+#[test]
+fn trust_verified_import_rejects_self_missing_and_revoked_evidence() {
+    // KB-R13: `--trust-verified` enforces verify-equivalent mechanical
+    // conditions per record: no self-reference, every evidence ID exists,
+    // and no invalidated / superseded / disputed evidence.
+    let (_root, store) = init_store("trust-evidence");
+    store.add(new_record("KB-OK"), false).unwrap();
+    store.add(new_record("KB-INV"), false).unwrap();
+    store.add(new_record("KB-SUP"), false).unwrap();
+    store.add(new_record("KB-NEXT"), false).unwrap();
+    store.add(new_record("KB-DIS"), false).unwrap();
+    store
+        .invalidate("KB-INV", Some("retracted".to_string()), None, false)
+        .unwrap();
+    store.supersede("KB-SUP", "KB-NEXT", None).unwrap();
+    store
+        .dispute("KB-DIS", Some("contested".to_string()), None, false)
+        .unwrap();
+    store.add(new_record("KB-TPL"), false).unwrap();
+    store
+        .verify(
+            "KB-TPL",
+            VerifyRequest {
+                method: "lab-notebook".to_string(),
+                evidence: vec!["KB-OK".to_string()],
+                verifier: None,
+                note: None,
+                if_generation: None,
+                allow_secrets: false,
+            },
+        )
+        .unwrap();
+    let template = record_json(&store, "KB-TPL");
+
+    let payload = serde_json::to_value(vec![
+        verified_json_like(&template, "V-SELF", &["V-SELF"]),
+        verified_json_like(&template, "V-MISS", &["KB-GHOST"]),
+        verified_json_like(&template, "V-INV", &["KB-INV"]),
+        verified_json_like(&template, "V-SUP", &["KB-SUP"]),
+        verified_json_like(&template, "V-DIS", &["KB-DIS"]),
+        verified_json_like(&template, "V-GOOD", &["KB-OK"]),
+    ])
+    .unwrap();
+    let report = store
+        .import_json(&serde_json::to_string(&payload).unwrap(), false, true)
+        .unwrap();
+    // Only the record resting on live evidence survives; every other
+    // failure is a per-record error, never a silent overwrite.
+    assert_eq!(report.imported, 1, "{report:?}");
+    assert_eq!(report.errors.len(), 5, "{report:?}");
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("V-SELF") && (e.contains("itself") || e.contains("self"))),
+        "{report:?}"
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("V-MISS") && e.contains("does not exist")),
+        "{report:?}"
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("V-INV") && e.contains("revoked")),
+        "{report:?}"
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("V-SUP") && e.contains("revoked")),
+        "{report:?}"
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("V-DIS") && e.contains("disputed")),
+        "{report:?}"
+    );
+    let good = store.get("V-GOOD").unwrap();
+    assert_eq!(good.status, Status::Verified);
+    assert_eq!(good.generation, 0);
+    assert!(store.get("V-SELF").is_err());
+}
+
+#[test]
+fn trust_verified_import_is_order_independent() {
+    // KB-R13: evidence resolution covers in-payload peers, so the verifier
+    // may be listed before its evidence; pre-existing store records count too.
+    let (_root, src) = init_store("trust-order-src");
+    src.add(new_record("KB-E"), false).unwrap();
+    src.add(new_record("KB-V"), false).unwrap();
+    src.verify(
+        "KB-V",
+        VerifyRequest {
+            method: "lab-notebook".to_string(),
+            evidence: vec!["KB-E".to_string()],
+            verifier: None,
+            note: None,
+            if_generation: None,
+            allow_secrets: false,
+        },
+    )
+    .unwrap();
+    let mut records: Vec<serde_json::Value> =
+        serde_json::from_str(&src.export_json().unwrap()).unwrap();
+    records.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str()));
+    assert_eq!(records[0]["id"], "KB-V");
+
+    // Verifier-first payload order still imports with `verified` preserved.
+    let (_root2, store2) = init_store("trust-order");
+    let report = store2
+        .import_json(&serde_json::to_string(&records).unwrap(), false, true)
+        .unwrap();
+    assert!(report.is_ok(), "{report:?}");
+    assert_eq!(report.imported, 2);
+    assert_eq!(store2.get("KB-V").unwrap().status, Status::Verified);
+    assert!(store2.validate().unwrap().is_ok());
+
+    // Evidence already living in the store resolves the same way.
+    let (_root3, store3) = init_store("trust-order-store");
+    store3.add(new_record("KB-E"), false).unwrap();
+    let only_verifier = serde_json::to_string(&vec![records[0].clone()]).unwrap();
+    let report = store3.import_json(&only_verifier, false, true).unwrap();
+    assert!(report.is_ok(), "{report:?}");
+    assert_eq!(store3.get("KB-V").unwrap().status, Status::Verified);
+}
+
+#[test]
+fn trust_verified_import_cascades_dependents_of_failed_records() {
+    // KB-R13: partial failure must not leave dependents dangling. The
+    // payload is deliberately scrambled; dependents of failed records are
+    // themselves errors regardless of position.
+    let (_root, src) = init_store("trust-cascade-src");
+    src.add(new_record("KB-TPL"), false).unwrap();
+    src.add(new_record("KB-E"), false).unwrap();
+    src.verify(
+        "KB-TPL",
+        VerifyRequest {
+            method: "lab-notebook".to_string(),
+            evidence: vec!["KB-E".to_string()],
+            verifier: None,
+            note: None,
+            if_generation: None,
+            allow_secrets: false,
+        },
+    )
+    .unwrap();
+    let template = record_json(&src, "KB-TPL");
+    let mut bad = verified_json_like(&template, "KB-BAD", &["KB-E"]);
+    bad.as_object_mut().unwrap().remove("method");
+    bad["evidence"] = serde_json::Value::Array(vec![]);
+    let mid = verified_json_like(&template, "KB-MID", &["KB-BAD"]);
+    let mut leaf = verified_json_like(&template, "KB-LEAF", &["KB-MID"]);
+    leaf["status"] = serde_json::Value::String("unverified".to_string());
+    let mut good = verified_json_like(&template, "KB-GOOD", &[]);
+    good["status"] = serde_json::Value::String("unverified".to_string());
+    good["evidence"] = serde_json::Value::Array(vec![]);
+    // Scrambled: dependent first, broken root in the middle.
+    let payload = serde_json::to_value(vec![leaf, mid, bad, good]).unwrap();
+
+    let (_root2, store2) = init_store("trust-cascade");
+    let report = store2
+        .import_json(&serde_json::to_string(&payload).unwrap(), false, true)
+        .unwrap();
+    assert_eq!(report.imported, 1, "{report:?}");
+    assert_eq!(report.errors.len(), 3, "{report:?}");
+    assert!(
+        report.errors.iter().any(|e| e.contains("KB-BAD")),
+        "{report:?}"
+    );
+    assert!(
+        report.errors.iter().any(|e| e.contains("KB-MID")),
+        "{report:?}"
+    );
+    assert!(
+        report.errors.iter().any(|e| e.contains("KB-LEAF")
+            && (e.contains("failed to import") || e.contains("does not exist"))),
+        "{report:?}"
+    );
+    assert!(store2.get("KB-GOOD").is_ok());
+    assert!(store2.get("KB-MID").is_err());
+    // No dangling references survived the partial failure.
+    assert!(store2.validate().unwrap().is_ok(), "{report:?}");
+
+    // The same payload without trust keeps the legacy behavior: demotion,
+    // no cascade, and the broken root alone is refused.
+    let (_root3, store3) = init_store("trust-cascade-untrusted");
+    let report = store3
+        .import_json(&serde_json::to_string(&payload).unwrap(), false, false)
+        .unwrap();
+    assert_eq!(report.imported, 3, "{report:?}");
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    assert!(report.errors[0].contains("KB-BAD"), "{report:?}");
+    assert_eq!(store3.get("KB-MID").unwrap().status, Status::Unverified);
+}
+
+#[test]
+fn normal_import_stays_order_free_and_demotes() {
+    // KB-R13: the two-pass restructure must not harden the normal path.
+    // A verifier listed before its evidence still imports (demoted).
+    let (_root, src) = init_store("normal-order-src");
+    src.add(new_record("KB-E"), false).unwrap();
+    src.add(new_record("KB-V"), false).unwrap();
+    src.verify(
+        "KB-V",
+        VerifyRequest {
+            method: "lab-notebook".to_string(),
+            evidence: vec!["KB-E".to_string()],
+            verifier: None,
+            note: None,
+            if_generation: None,
+            allow_secrets: false,
+        },
+    )
+    .unwrap();
+    let mut records: Vec<serde_json::Value> =
+        serde_json::from_str(&src.export_json().unwrap()).unwrap();
+    records.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str()));
+    assert_eq!(records[0]["id"], "KB-V");
+
+    let (_root2, store2) = init_store("normal-order");
+    let report = store2
+        .import_json(&serde_json::to_string(&records).unwrap(), false, false)
+        .unwrap();
+    assert!(report.is_ok(), "{report:?}");
+    let demoted = store2.get("KB-V").unwrap();
+    assert_eq!(demoted.status, Status::Unverified);
+    assert_eq!(demoted.evidence, vec!["KB-E".to_string()]);
+    assert!(store2.validate().unwrap().is_ok());
+}
+
+#[test]
+fn import_rejects_within_payload_duplicates_without_overwrite() {
+    // KB-R13: a duplicate ID inside one payload is a per-record error, never
+    // a silent overwrite; the first occurrence wins.
+    let (_root, src) = init_store("dup-payload-src");
+    src.add(new_record("KB-DUP"), false).unwrap();
+    src.add(new_record("KB-OTHER"), false).unwrap();
+    let records: Vec<serde_json::Value> =
+        serde_json::from_str(&src.export_json().unwrap()).unwrap();
+    let mut twin = records[0].clone();
+    twin["title"] = serde_json::Value::String("Forged twin title".to_string());
+    let payload = serde_json::to_value(vec![records[0].clone(), twin, records[1].clone()]).unwrap();
+
+    let (_root2, store2) = init_store("dup-payload");
+    let report = store2
+        .import_json(&serde_json::to_string(&payload).unwrap(), false, false)
+        .unwrap();
+    assert_eq!(report.imported, 2, "{report:?}");
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    assert!(
+        report.errors[0].contains("KB-DUP") && report.errors[0].contains("duplicate"),
+        "{report:?}"
+    );
+    // The first occurrence won; the twin did not overwrite it.
+    assert_eq!(store2.get("KB-DUP").unwrap().title, "Title KB-DUP");
+
+    // Retrying the same payload hits the duplicate-ID guard (no overwrite,
+    // no double-import).
+    let retry = store2
+        .import_json(&serde_json::to_string(&payload).unwrap(), false, false)
+        .unwrap();
+    assert_eq!(retry.imported, 0, "{retry:?}");
+    assert_eq!(retry.errors.len(), 3, "{retry:?}");
+    assert!(
+        retry.errors.iter().all(|e| e.contains("duplicate")),
+        "{retry:?}"
+    );
+    assert_eq!(store2.get("KB-DUP").unwrap().generation, 0);
+}
+
+// ---------- KB-R14: import index-sync recovery ----------
+
+#[test]
+fn import_index_sync_is_recoverable_without_reimport() {
+    // KB-R14: when the canonical write succeeded but the index sync failed
+    // during import, the record counts as saved (`imported`) and surfaces a
+    // distinct recoverable entry pointing at `reindex` (never re-import).
+    let (_root, src) = init_store("import-sync-src");
+    src.add(new_record("KB-001"), false).unwrap();
+    src.add(new_record("KB-002"), false).unwrap();
+    let payload = src.export_json().unwrap();
+
+    let (root2, store2) = init_store("import-sync-dst");
+    // Fault injection: block the snapshot path with a directory so the
+    // atomic index rewrite fails while canonical writes still succeed.
+    fs::remove_file(root2.join(".kb/index.json")).unwrap();
+    fs::create_dir(root2.join(".kb/index.json")).unwrap();
+    let report = store2.import_json(&payload, false, false).unwrap();
+    assert!(!report.is_ok(), "{report:?}");
+    // Saved, not lost: both records count as imported with no hard errors.
+    assert_eq!(report.imported, 2, "{report:?}");
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.index_errors.len(), 2, "{report:?}");
+    for entry in &report.index_errors {
+        assert!(entry.contains("reindex"), "{entry}");
+        assert!(entry.contains("do not re-import"), "{entry}");
+    }
+    assert!(
+        report.index_errors.iter().any(|e| e.contains("KB-001")),
+        "{report:?}"
+    );
+    assert!(
+        report.index_errors.iter().any(|e| e.contains("KB-002")),
+        "{report:?}"
+    );
+    // The canonical records persisted despite the index failure.
+    assert_eq!(store2.get("KB-001").unwrap().generation, 0);
+    assert_eq!(store2.get("KB-002").unwrap().generation, 0);
+
+    // Retry does not double-import: the duplicate-ID guard holds (no silent
+    // overwrite, no second index-sync entry for the same records).
+    let retry = store2.import_json(&payload, false, false).unwrap();
+    assert_eq!(retry.imported, 0, "{retry:?}");
+    assert_eq!(retry.errors.len(), 2, "{retry:?}");
+    assert!(
+        retry.errors.iter().all(|e| e.contains("duplicate")),
+        "{retry:?}"
+    );
+    assert!(retry.index_errors.is_empty(), "{retry:?}");
+    assert_eq!(store2.get("KB-001").unwrap().generation, 0);
+
+    // Recovery: unblock the snapshot path and reindex rebuilds it.
+    fs::remove_dir(root2.join(".kb/index.json")).unwrap();
+    assert_eq!(store2.reindex().unwrap().len(), 2);
+    assert!(store2.validate().unwrap().is_ok());
 }

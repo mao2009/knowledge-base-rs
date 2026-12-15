@@ -116,16 +116,28 @@ impl ValidationReport {
 /// Result of [`Store::import_json`].
 #[derive(Debug, Clone, Default)]
 pub struct ImportReport {
-    /// Records successfully imported.
+    /// Records successfully imported (canonical files persisted).
+    ///
+    /// This count *includes* records listed in [`ImportReport::index_errors`]:
+    /// their canonical files are saved and must not be re-imported.
     pub imported: usize,
     /// Per-record failures (import continues past them).
     pub errors: Vec<String>,
+    /// Records whose canonical file persisted but whose `.kb/index.json`
+    /// refresh failed ([`StoreError::IndexSync`]). These entries are saved,
+    /// not lost: recover with `kb reindex`, never by re-importing (a retry
+    /// hits the duplicate-ID guard instead of overwriting).
+    pub index_errors: Vec<String>,
 }
 
 impl ImportReport {
-    /// True when every record imported.
+    /// True when every record imported with a fresh index.
+    ///
+    /// A report with only [`ImportReport::index_errors`] still counts every
+    /// record as saved ([`ImportReport::imported`]); `false` here then means
+    /// "re-run `kb reindex`", not "re-import".
     pub fn is_ok(&self) -> bool {
-        self.errors.is_empty()
+        self.errors.is_empty() && self.index_errors.is_empty()
     }
 }
 
@@ -665,6 +677,30 @@ impl Store {
     /// as external reference data) unless `trust_verified` is set, which is
     /// reserved for restoring your own backups. Bookkeeping the importer
     /// must not forge (`generation`) is still reset to 0.
+    ///
+    /// `trust_verified` is an explicit operator trust designation for
+    /// restoring your own backups: it preserves `verified` status only for
+    /// records that satisfy the same mechanical evidence checks as
+    /// [`Store::verify`] (no self-reference, every evidence ID exists, no
+    /// invalidated / superseded / disputed evidence), resolved
+    /// order-independently against the store plus the other records in the
+    /// payload. It is NOT cryptographic proof of backup authenticity:
+    /// anyone holding the export file can forge its bytes, so never enable
+    /// it for foreign or otherwise untrusted payloads.
+    ///
+    /// Validation is two-pass and order-independent: every record is
+    /// mechanically validated (including cross-references inside the payload)
+    /// before anything is written, and a record whose evidence or
+    /// `superseded_by` target failed to import is itself an error, so a
+    /// partial failure never leaves dependents dangling. Duplicate IDs
+    /// (against the store or inside the payload) are per-record errors,
+    /// never silent overwrites.
+    ///
+    /// A record whose canonical file persisted but whose index refresh
+    /// failed is counted as imported (it is saved) and reported distinctly
+    /// in [`ImportReport::index_errors`] as a recoverable
+    /// [`StoreError::IndexSync`]: re-run `kb reindex`, do not re-import
+    /// (retrying hits the duplicate-ID guard).
     pub fn import_json(
         &self,
         payload: &str,
@@ -674,23 +710,134 @@ impl Store {
         let records: Vec<Record> = serde_json::from_str(payload)?;
         let _lock = LockGuard::acquire(&self.kb_dir())?;
         let mut report = ImportReport::default();
-        for mut record in records {
-            let label = if record.id.is_empty() {
-                "<missing id>".to_string()
-            } else {
-                record.id.clone()
-            };
-            if let Err(err) = self.check_imported(&record, allow_secrets) {
-                report.errors.push(format!("record '{label}': {err}"));
+        // Per-record first errors, kept in payload order. `None` means the
+        // record survived validation so far.
+        let mut first_error: Vec<Option<String>> = vec![None; records.len()];
+        let mut ok = vec![true; records.len()];
+        let fail = |ok: &mut Vec<bool>,
+                    first_error: &mut Vec<Option<String>>,
+                    index: usize,
+                    message: String| {
+            ok[index] = false;
+            if first_error[index].is_none() {
+                first_error[index] = Some(message);
+            }
+        };
+
+        // ---- Pass 1: mechanical per-record validation (order-independent).
+        let mut seen_in_payload = std::collections::BTreeSet::new();
+        for (index, record) in records.iter().enumerate() {
+            let label = record_label(&record.id);
+            if let Err(err) = self.check_imported(record, allow_secrets, None) {
+                fail(
+                    &mut ok,
+                    &mut first_error,
+                    index,
+                    format!("record '{label}': {err}"),
+                );
                 continue;
             }
+            // check_imported enforces a valid ID, so the canonical path
+            // constructor cannot fail here.
             let path = self.record_path(&record.id)?;
             if path.exists() {
-                report
-                    .errors
-                    .push(format!("record '{label}': duplicate id"));
+                fail(
+                    &mut ok,
+                    &mut first_error,
+                    index,
+                    format!("record '{label}': duplicate id"),
+                );
                 continue;
             }
+            // Deferred writes (pass 2) mean a later payload twin no longer
+            // collides with an already-written file: reject it explicitly so
+            // a duplicate ID is always a per-record error, never a silent
+            // overwrite. The first occurrence wins.
+            if !seen_in_payload.insert(record.id.clone()) {
+                fail(
+                    &mut ok,
+                    &mut first_error,
+                    index,
+                    format!("record '{label}': duplicate id"),
+                );
+            }
+        }
+
+        // All IDs present anywhere in the payload (valid or not).
+        let payload_ids: std::collections::BTreeSet<String> =
+            records.iter().map(|record| record.id.clone()).collect();
+
+        // ---- Pass 1b/1c (`trust_verified` only): verify-equivalent
+        // evidence acceptance plus cascade, to a fixpoint. A dependent of a
+        // failed record is itself an error, so partial failure cannot leave
+        // dangling evidence behind.
+        if trust_verified {
+            loop {
+                // Currently surviving payload records, the in-payload half
+                // of the order-independent evidence resolution.
+                let mut survivors = BTreeMap::new();
+                for (index, record) in records.iter().enumerate() {
+                    if ok[index] {
+                        survivors.insert(record.id.clone(), record.status);
+                    }
+                }
+                let mut changed = false;
+                for (index, record) in records.iter().enumerate() {
+                    if !ok[index] {
+                        continue;
+                    }
+                    let label = record_label(&record.id);
+                    // Verify-equivalent mechanical conditions for records
+                    // that keep `verified` (see `check_imported`).
+                    if record.status == Status::Verified {
+                        if let Err(err) =
+                            self.check_imported(record, allow_secrets, Some(&survivors))
+                        {
+                            fail(
+                                &mut ok,
+                                &mut first_error,
+                                index,
+                                format!("record '{label}': {err}"),
+                            );
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    // Cascade: every evidence / superseded_by edge must
+                    // resolve to a surviving payload record or an existing
+                    // canonical record. Edges into payload records that
+                    // failed validation are errors (dependents of failed
+                    // records fail too); edges missing everywhere keep the
+                    // legacy behavior (reported later by `validate`).
+                    let mut dangling: Option<String> = None;
+                    for target in record.evidence.iter().chain(record.superseded_by.iter()) {
+                        if survivors.contains_key(target) || self.canonical_exists(target) {
+                            continue;
+                        }
+                        if payload_ids.contains(target) {
+                            dangling = Some(format!(
+                                "record '{label}': cites '{target}' which failed to import"
+                            ));
+                            break;
+                        }
+                    }
+                    if let Some(message) = dangling {
+                        fail(&mut ok, &mut first_error, index, message);
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+
+        // ---- Pass 2: write survivors in payload order.
+        for (index, mut record) in records.into_iter().enumerate() {
+            if !ok[index] {
+                continue;
+            }
+            let label = record_label(&record.id);
             // Import is never a promotion path: demote external `verified`
             // records to `unverified`, keeping method / evidence / verifier
             // / note as external reference data (KB-R02). The explicit
@@ -700,19 +847,54 @@ impl Store {
             }
             // Normalize bookkeeping the importer must not forge.
             if record.schema_version != CURRENT_SCHEMA_VERSION {
-                report.errors.push(format!(
-                    "record '{label}': unknown schema_version {}",
-                    record.schema_version
-                ));
+                fail(
+                    &mut ok,
+                    &mut first_error,
+                    index,
+                    format!(
+                        "record '{label}': unknown schema_version {}",
+                        record.schema_version
+                    ),
+                );
                 continue;
             }
             record.generation = 0;
             match self.write_record_unlocked(&record) {
                 Ok(()) => report.imported += 1,
-                Err(err) => report.errors.push(format!("record '{label}': {err}")),
+                // The canonical file already persisted: count the record as
+                // saved and surface the stale index as a distinct
+                // recoverable entry (reindex, never re-import).
+                Err(StoreError::IndexSync {
+                    id,
+                    generation,
+                    reason,
+                }) => {
+                    report.imported += 1;
+                    report.index_errors.push(format!(
+                        "record '{id}': canonical record persisted (generation {generation}) but the index update failed ({reason}); re-run `kb reindex` to regenerate the index, do not re-import"
+                    ));
+                }
+                Err(err) => fail(
+                    &mut ok,
+                    &mut first_error,
+                    index,
+                    format!("record '{label}': {err}"),
+                ),
             }
         }
+        report.errors = first_error.into_iter().flatten().collect();
         Ok(report)
+    }
+
+    /// True when a canonical record file already exists for `id`.
+    ///
+    /// `false` covers missing files and IDs that cannot name a canonical
+    /// path; callers only use this for references that already passed
+    /// ID-shape validation.
+    fn canonical_exists(&self, id: &str) -> bool {
+        self.record_path(id)
+            .map(|path| path.exists())
+            .unwrap_or(false)
     }
 
     /// Read all canonical files, ordered by ID. Any corruption is an error.
@@ -817,7 +999,20 @@ impl Store {
     }
 
     /// Validate an imported record (ID, schema, sizes, secrets).
-    fn check_imported(&self, record: &Record, allow_secrets: bool) -> Result<(), StoreError> {
+    ///
+    /// `trust_peers` carries the `--trust-verified` evidence-acceptance
+    /// context: `Some` maps the IDs of the payload records that survived
+    /// validation so far to their imported statuses. It is deliberately an
+    /// inline parameter of this import-only check, not a helper shared with
+    /// [`Store::verify`]: the same mechanical conditions are enforced, but
+    /// resolution additionally covers in-payload peers so validation stays
+    /// order-independent.
+    fn check_imported(
+        &self,
+        record: &Record,
+        allow_secrets: bool,
+        trust_peers: Option<&BTreeMap<String, Status>>,
+    ) -> Result<(), StoreError> {
         validate_id(&record.id)?;
         if record.schema_version != CURRENT_SCHEMA_VERSION {
             return Err(StoreError::UnknownSchema(record.schema_version));
@@ -871,6 +1066,48 @@ impl Store {
                     path: "<import>".to_string(),
                     reason: format!("imported verified record '{}' has no evidence", record.id),
                 });
+            }
+            // `--trust-verified` evidence acceptance (KB-R13): verify-
+            // equivalent mechanical conditions for records that keep
+            // `verified`. Status resolves order-independently against the
+            // surviving in-payload peers first, then the existing canonical
+            // records (read through the canonical path, like `verify`).
+            // Unlike `verify`, disputed evidence is refused as well: the
+            // operator restoring a backup must be able to tell that every
+            // preserved verification still rests on live grounds.
+            if let Some(peers) = trust_peers {
+                for evidence_id in &record.evidence {
+                    if evidence_id == &record.id {
+                        return Err(StoreError::SelfClaim(format!(
+                            "imported verified record '{}' cites itself as evidence",
+                            record.id
+                        )));
+                    }
+                    let target = peers.get(evidence_id).copied().or_else(|| {
+                        self.record_path(evidence_id)
+                            .ok()
+                            .and_then(|path| self.read_record(&path, Some(evidence_id)).ok())
+                            .map(|evidence| evidence.status)
+                    });
+                    match target {
+                        None => {
+                            return Err(StoreError::UnknownEvidence(evidence_id.clone()));
+                        }
+                        Some(Status::Invalidated | Status::Superseded) => {
+                            return Err(StoreError::RevokedEvidence(evidence_id.clone()));
+                        }
+                        Some(Status::Disputed) => {
+                            return Err(StoreError::Corrupt {
+                                path: "<import>".to_string(),
+                                reason: format!(
+                                    "imported verified record '{}' cites disputed evidence '{evidence_id}'",
+                                    record.id
+                                ),
+                            });
+                        }
+                        Some(_) => {}
+                    }
+                }
             }
         }
         if record.status == Status::Superseded && record.superseded_by.is_none() {
@@ -952,6 +1189,15 @@ impl Store {
         let payload = serde_json::to_string_pretty(&index)?;
         atomic_write(&self.index_path(), payload.as_bytes())?;
         Ok(index)
+    }
+}
+
+/// Display label for a record ID that may itself be missing/invalid.
+fn record_label(id: &str) -> String {
+    if id.is_empty() {
+        "<missing id>".to_string()
+    } else {
+        id.to_string()
     }
 }
 

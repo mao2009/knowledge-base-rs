@@ -325,3 +325,105 @@ fn t4_invalid_input_is_refused() {
     let err = must_fail(&root, &["dispute", "KB-404"]);
     assert!(err.contains("not found") || err.contains("KB-404"), "{err}");
 }
+
+/// T5 (KB-R13): `--trust-verified` help text marks the flag as an explicit
+/// operator trust designation, NOT cryptographic proof of backup authenticity.
+#[test]
+fn t5_trust_verified_help_states_operator_trust() {
+    let root = test_root("t5-help");
+    must_ok(&root, &["init"]);
+    let out = kb_text(&root, &["import", "--help"]);
+    assert!(out.status.success());
+    let help = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        help.contains("trust_verified") || help.contains("trust-verified"),
+        "{help}"
+    );
+    assert!(help.contains("NOT cryptographic proof"), "{help}");
+    assert!(help.contains("operator trust designation"), "{help}");
+}
+
+/// T6 (KB-R14): a fault-injected index-sync failure during `import` stays a
+/// distinct recoverable entry in both JSON and text output: the records
+/// count as imported, the message points at `reindex` (never re-import),
+/// and retrying hits the duplicate-ID guard instead of double-importing.
+#[test]
+fn t6_import_index_sync_points_at_reindex() {
+    let root = test_root("t6-src");
+    must_ok(&root, &["init"]);
+    add(&root, "KB-001", &[]);
+    let export_out = kb(&root, &["export"]);
+    assert!(export_out.status.success());
+    let payload = String::from_utf8(export_out.stdout).unwrap();
+
+    let root2 = test_root("t6-dst");
+    must_ok(&root2, &["init"]);
+    let import_file = root2.join("export.json");
+    fs::write(&import_file, &payload).unwrap();
+    // Fault injection: block the snapshot path with a directory so the
+    // atomic index rewrite fails while canonical writes still succeed.
+    fs::remove_file(root2.join(".kb/index.json")).unwrap();
+    fs::create_dir(root2.join(".kb/index.json")).unwrap();
+
+    // JSON output carries the distinct `index_errors` entry.
+    let out = kb(
+        &root2,
+        &["import", "--input", import_file.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    assert_eq!(report["imported"], 1, "{report}");
+    assert_eq!(report["ok"], false, "{report}");
+    let index_errors = report["index_errors"].as_array().unwrap();
+    assert_eq!(index_errors.len(), 1, "{report}");
+    let entry = index_errors[0].as_str().unwrap();
+    assert!(entry.contains("KB-001"), "{entry}");
+    assert!(entry.contains("reindex"), "{entry}");
+    assert!(entry.contains("do not re-import"), "{entry}");
+
+    // Text output surfaces the same distinction (fresh fault-injected
+    // destination: the JSON run above already persisted KB-001, so a text
+    // rerun there would only report the duplicate-ID guard).
+    let root3 = test_root("t6-text");
+    must_ok(&root3, &["init"]);
+    let import_file3 = root3.join("export.json");
+    fs::write(&import_file3, &payload).unwrap();
+    fs::remove_file(root3.join(".kb/index.json")).unwrap();
+    fs::create_dir(root3.join(".kb/index.json")).unwrap();
+    let out = kb_text(
+        &root3,
+        &["import", "--input", import_file3.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(text.contains("index sync"), "{text}");
+    assert!(text.contains("reindex"), "{text}");
+    assert!(text.contains("do not re-import"), "{text}");
+
+    // The canonical record persisted: retry hits the duplicate-ID guard.
+    let record = must_ok(&root2, &["get", "KB-001"]);
+    assert_eq!(record["generation"], 0);
+    let out = kb(
+        &root2,
+        &["import", "--input", import_file.to_str().unwrap()],
+    );
+    let retry: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    assert_eq!(retry["imported"], 0, "{retry}");
+    assert!(
+        retry["index_errors"].as_array().unwrap().is_empty(),
+        "{retry}"
+    );
+    assert!(
+        retry["errors"][0].as_str().unwrap().contains("duplicate"),
+        "{retry}"
+    );
+
+    // Recovery via reindex, not re-import.
+    fs::remove_dir(root2.join(".kb/index.json")).unwrap();
+    let index = must_ok(&root2, &["reindex"]);
+    assert_eq!(index["entries"].as_array().unwrap().len(), 1);
+    let report = must_ok(&root2, &["validate"]);
+    assert_eq!(report["ok"], true);
+}
