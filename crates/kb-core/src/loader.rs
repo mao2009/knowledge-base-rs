@@ -133,8 +133,20 @@ fn collect_files(dir: &Path, ext: &str, errors: &mut Vec<LoadError>) -> Vec<walk
     // symlink must also be a diagnostic, not a silent empty result
     // (`Path::exists` follows links, so it reports false for dangling
     // links). A genuinely missing dir stays a silent empty result.
+    //
+    // KB-R25: only `NotFound` (missing dir) is a silent empty result.
+    // Any other metadata failure (notably `PermissionDenied`) is an
+    // explicit `Io` diagnostic: unreadable is not the same as absent,
+    // and must never look like an empty knowledge set.
     match std::fs::symlink_metadata(dir) {
-        Err(_) => return files,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return files,
+        Err(e) => {
+            errors.push(LoadError::Io {
+                path: dir.display().to_string(),
+                source: e,
+            });
+            return files;
+        }
         Ok(m) if m.file_type().is_symlink() => {
             errors.push(LoadError::Rejected {
                 path: dir.display().to_string(),

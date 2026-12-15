@@ -85,6 +85,24 @@ KB001–KB014。詳細は [`docs/rules.md`](docs/rules.md)。
 本リポジトリ直下の `knowledge/` `qa/` `answers/` は本ツール自身の知識ベースであり、
 CI で自身を検証する（ドッグフーディング）。
 
+## 汎用ナレッジ基盤 `kb`（実用化ラウンド）
+
+Human and AI Developers向けの永続化・検索・再利用基盤。ローカルファースト、
+オフライン可、特定LLM/クラウド非依存。詳細は `docs/kb-infra-spec.md`。
+
+```sh
+KB=/tmp/my-kb; ./target/debug/kb --root $KB init
+./target/debug/kb --root $KB add --kind fact --id F-001 --title "..." --project demo --body "..."
+./target/debug/kb --root $KB verify F-001 --method "doc-review" --evidence OTHER-ID --verifier owner
+./target/debug/kb --root $KB search "..." --project demo
+./target/debug/kb --root $KB validate
+```
+
+- 同時更新は `generation`＋`--if-generation` で競合検出（後勝ち禁止）、原子書込、ロック。
+- `verified` 昇格は `method`＋実在 `evidence` が必須（自己申告のみ不可）。
+- MCPサーバー: `kb-mcp --root $KB [--read-only]`（stdio JSON-RPC、9ツール、書込分離）。
+- 合成パイロット: `examples/bios-demo/demo.sh`（合成データのみ、`rom/` 禁止）。
+
 ## 開発
 
 ```sh

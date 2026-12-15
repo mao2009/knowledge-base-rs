@@ -1,0 +1,19 @@
+[package]
+name = "kb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "CLI for the kb knowledge store (init/add/get/list/search/update/verify/dispute/invalidate/supersede/validate/reindex/export/import)"
+
+[[bin]]
+name = "kb"
+path = "src/main.rs"
+
+[dependencies]
+kb-store.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

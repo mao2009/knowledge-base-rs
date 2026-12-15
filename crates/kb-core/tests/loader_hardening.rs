@@ -349,3 +349,109 @@ fn symlinked_root_dir_is_refused_not_followed() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn missing_content_dir_is_silent_empty() {
+    // KB-R25 lock-in: a genuinely missing content dir (NotFound) stays a
+    // silent empty result -- no entries, no diagnostics. Absent and
+    // unreadable must not look alike.
+    let dir = setup("missing-dir");
+    std::fs::remove_dir_all(dir.join("knowledge")).unwrap();
+    let kb = KnowledgeBase::load(&dir).unwrap();
+    assert_eq!(kb.entries.len(), 0);
+    assert!(
+        kb.entry_errors.is_empty(),
+        "missing dir must be silent, got {:?}",
+        kb.entry_errors
+    );
+    // The other buckets are unaffected.
+    assert_eq!(kb.qa_cases.len(), 1);
+    assert_eq!(kb.answers.len(), 1);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+#[cfg(unix)]
+fn unreadable_root_is_an_io_diagnostic_not_empty() {
+    // KB-R25: a metadata failure other than NotFound (here PermissionDenied
+    // from a permission-stripped root) is an explicit `Io` diagnostic, not
+    // a silent empty set. `symlink_metadata` on each content dir fails
+    // with EACCES once the root loses its search bit, so every bucket must
+    // report instead of vanishing.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = setup("unreadable-root");
+    // Capability probe (independent of the loader): if this environment
+    // bypasses permission bits (e.g. running as root), chmod-based denial
+    // cannot be observed here -- skip instead of asserting vacuously.
+    let probe = dir.join("probe-noaccess");
+    std::fs::create_dir_all(probe.join("sub")).unwrap();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let bypasses_perms = std::fs::symlink_metadata(probe.join("sub")).is_ok();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::remove_dir_all(&probe).unwrap();
+    if bypasses_perms {
+        std::fs::remove_dir_all(&dir).ok();
+        return;
+    }
+    let contract = KnowledgeContract::load(&dir.join("knowledge-contract.toml")).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let kb = KnowledgeBase::load(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(kb.entries.len(), 0);
+    assert_eq!(kb.qa_cases.len(), 0);
+    assert_eq!(kb.answers.len(), 0);
+    for (bucket, errors) in [
+        ("knowledge", &kb.entry_errors),
+        ("qa", &kb.qa_errors),
+        ("answers", &kb.answer_errors),
+    ] {
+        assert_eq!(
+            errors.len(),
+            1,
+            "{bucket} metadata failure must be exactly one diagnostic, got {errors:?}"
+        );
+        assert!(
+            format!("{}", errors[0]).contains("io error"),
+            "{bucket} diagnostic must be an Io error, got {:?}",
+            errors[0]
+        );
+    }
+    let report = kb_core::validate::validate(&kb, &contract);
+    assert!(!report.passed);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+#[cfg(unix)]
+fn dangling_root_symlink_is_refused_not_followed() {
+    // KB-R25 lock-in: a dangling content-root symlink still hits the
+    // symlink-refusal arm (`symlink_metadata` reports the link itself),
+    // never the NotFound-silent path and never the Io path.
+    let dir = setup("dangling-root");
+    std::fs::remove_dir_all(dir.join("knowledge")).unwrap();
+    symlink(&dir.join("does-not-exist"), &dir.join("knowledge"));
+    let kb = KnowledgeBase::load(&dir).unwrap();
+    assert_eq!(kb.entries.len(), 0, "must not load through a dangling root");
+    assert_eq!(
+        kb.entry_errors.len(),
+        1,
+        "dangling root must be a load error"
+    );
+    assert!(
+        kb.entry_errors
+            .iter()
+            .all(|e| format!("{e}").contains("symlink")),
+        "{:?}",
+        kb.entry_errors
+    );
+    let report = validate(&dir);
+    assert!(!report.passed);
+    assert!(
+        report.diagnostics.iter().any(|d| d.rule == "KB001"
+            && d.severity == kb_core::Severity::Error
+            && d.message.contains("symlink")),
+        "expected KB001 symlink load error, got {:?}",
+        report.diagnostics
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
