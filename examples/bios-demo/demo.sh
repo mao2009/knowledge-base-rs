@@ -25,7 +25,13 @@ seed BIOS-TOOL-001 fact "Pinned toolchain versions" bios-demo toolchain tool-001
 seed BIOS-OPEN-001 open_question "Unresolved: synthetic slot conflict" bios-demo open-questions open-001.md
 
 # Verify two records with method + evidence (self-claim alone is refused).
-$KB verify BIOS-GEAR-001 --method "pinned-core-doc-review" --evidence BIOS-TOOL-001 --verifier owner
+# Verify evidence before dependents: pins record verification-time
+# identity, so the evidence must already be in its final state.
+# NOTE: mutual verification (A cites B, B cites A) can never be stable:
+# the second verification changes the first record's content and stale-dates
+# the first pin. The store correctly reports the stale side ineffective.
+# This demo verifies one direction only (evidence stays unverified, which
+# the rules allow) to keep a clean, fully-effective baseline.
 $KB verify BIOS-TOOL-001 --method "toolchain-doc-review" --evidence BIOS-GEAR-001 --verifier owner
 
 # Negative: unverified promotion without method/evidence must fail.
