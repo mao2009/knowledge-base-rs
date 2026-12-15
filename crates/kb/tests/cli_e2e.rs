@@ -439,16 +439,28 @@ fn t7_list_text_flags_ineffective_verified() {
         &root,
         &[
             "add",
-            "--id", "KB-MAIN",
-            "--kind", "contract",
-            "--title", "Title KB-MAIN",
-            "--project", "bios",
-            "--body", "Body of KB-MAIN.",
+            "--id",
+            "KB-MAIN",
+            "--kind",
+            "contract",
+            "--title",
+            "Title KB-MAIN",
+            "--project",
+            "bios",
+            "--body",
+            "Body of KB-MAIN.",
         ],
     );
     must_ok(
         &root,
-        &["verify", "KB-MAIN", "--method", "lab-notebook", "--evidence", "KB-EV"],
+        &[
+            "verify",
+            "KB-MAIN",
+            "--method",
+            "lab-notebook",
+            "--evidence",
+            "KB-EV",
+        ],
     );
     must_ok(&root, &["invalidate", "KB-EV", "--reason", "retracted"]);
     let out = kb_text(&root, &["list"]);
@@ -466,5 +478,8 @@ fn t7_list_text_flags_ineffective_verified() {
         .iter()
         .find(|r| r["id"] == "KB-MAIN")
         .unwrap();
-    assert_eq!(main["effectiveness"]["effective"], serde_json::Value::Bool(false));
+    assert_eq!(
+        main["effectiveness"]["effective"],
+        serde_json::Value::Bool(false)
+    );
 }

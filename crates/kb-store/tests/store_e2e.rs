@@ -2184,10 +2184,7 @@ fn verify_evidence_shape_errors_never_echo() {
             },
         )
         .unwrap_err();
-    assert!(
-        matches!(err, kb_store::StoreError::InvalidId(_)),
-        "{err:?}"
-    );
+    assert!(matches!(err, kb_store::StoreError::InvalidId(_)), "{err:?}");
     assert!(!format!("{err}").contains("ghp_deadbeef123"), "{err:?}");
 }
 
@@ -2201,14 +2198,9 @@ fn import_invalid_id_errors_never_echo() {
     records[0]["id"] = serde_json::Value::String("ghp_deadbeef123".to_string());
     let (_root2, store2) = init_store("import-noecho-2");
     let payload = serde_json::to_string(&records).unwrap();
-    let report = store2
-        .import_json(&payload, false, false)
-        .unwrap();
+    let report = store2.import_json(&payload, false, false).unwrap();
     assert_eq!(report.imported, 0, "{report:?}");
     assert_eq!(report.errors.len(), 1, "{report:?}");
     assert!(report.errors[0].contains("<invalid id>"), "{report:?}");
-    assert!(
-        !report.errors[0].contains("ghp_deadbeef123"),
-        "{report:?}"
-    );
+    assert!(!report.errors[0].contains("ghp_deadbeef123"), "{report:?}");
 }
