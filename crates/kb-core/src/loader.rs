@@ -118,19 +118,42 @@ fn read_file(path: &Path) -> Result<String, LoadError> {
 /// Fail-closed candidate collection: symlinks are refused as load errors
 /// (WalkDir never follows them, so without this they would be silently
 /// skipped); only regular files with the wanted extension are returned.
+///
+/// KB-R15: the symlink check runs BEFORE extension filtering so that
+/// extensionless symlinks (e.g. a symlinked directory `subdir` with no
+/// extension) are refused instead of vanishing silently. Dangling symlinks
+/// are refused too: `symlink_metadata` inspects the link itself and never
+/// follows it, so a dangling link still reports `is_symlink`. WalkDir is
+/// never asked to follow links anywhere (including a symlinked root dir,
+/// which WalkDir would otherwise descend into).
 fn collect_files(dir: &Path, ext: &str, errors: &mut Vec<LoadError>) -> Vec<walkdir::DirEntry> {
     let mut files = Vec::new();
-    if !dir.exists() {
-        return files;
+    // Fail closed on a symlinked root: WalkDir would otherwise descend into
+    // the link target and load files through the link. A dangling root
+    // symlink must also be a diagnostic, not a silent empty result
+    // (`Path::exists` follows links, so it reports false for dangling
+    // links). A genuinely missing dir stays a silent empty result.
+    match std::fs::symlink_metadata(dir) {
+        Err(_) => return files,
+        Ok(m) if m.file_type().is_symlink() => {
+            errors.push(LoadError::Rejected {
+                path: dir.display().to_string(),
+                reason: "symlink entries are refused (fail closed: links are never followed)"
+                    .to_string(),
+            });
+            return files;
+        }
+        Ok(_) => {}
     }
     for entry in WalkDir::new(dir) {
         match entry {
             Ok(e) => {
-                if !e.path().extension().is_some_and(|x| x == ext) {
-                    continue;
-                }
-                // `symlink_metadata` (not `is_file`, which follows links)
-                // detects the link itself; `file_type` is checked too since
+                // Symlink check BEFORE extension filtering (KB-R15): an
+                // extensionless symlink (e.g. a symlinked dir `subdir`)
+                // must be refused, not skipped by the extension filter.
+                // `symlink_metadata` (not `metadata`/`is_file`, which follow
+                // links) detects the link itself, so dangling links are
+                // refused here too; `file_type` is checked as well since
                 // WalkDir reports the entry without following links.
                 let is_link = e.file_type().is_symlink()
                     || std::fs::symlink_metadata(e.path())
@@ -143,6 +166,8 @@ fn collect_files(dir: &Path, ext: &str, errors: &mut Vec<LoadError>) -> Vec<walk
                             "symlink entries are refused (fail closed: links are never followed)"
                                 .to_string(),
                     });
+                } else if !e.path().extension().is_some_and(|x| x == ext) {
+                    continue;
                 } else if e.file_type().is_file() {
                     files.push(e);
                 } else {

@@ -208,4 +208,144 @@ fn fifo_entries_are_rejected_not_skipped() {
         "{:?}",
         kb.entry_errors
     );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+#[cfg(unix)]
+fn extensionless_symlink_dir_is_refused_not_skipped() {
+    // KB-R15: the symlink check runs before extension filtering, so an
+    // extensionless symlink to a directory is refused instead of vanishing
+    // silently through the extension filter. WalkDir never descends into
+    // the link, so without refusal its valid target entries would disappear.
+    let dir = setup("extensionless-symlink-dir");
+    let target = dir.join("outside-real");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("S.md"), RULE).unwrap();
+    symlink(&target, &dir.join("knowledge").join("subdir"));
+    let kb = KnowledgeBase::load(&dir).unwrap();
+    assert_eq!(kb.entries.len(), 1, "must not descend into symlinked dir");
+    assert_eq!(
+        kb.entry_errors.len(),
+        1,
+        "symlinked dir must be a load error"
+    );
+    assert!(
+        kb.entry_errors
+            .iter()
+            .all(|e| format!("{e}").contains("symlink")),
+        "{:?}",
+        kb.entry_errors
+    );
+    let report = validate(&dir);
+    assert!(!report.passed);
+    assert!(
+        report.diagnostics.iter().any(|d| d.rule == "KB001"
+            && d.severity == kb_core::Severity::Error
+            && d.file.ends_with("subdir")
+            && d.message.contains("symlink")),
+        "expected KB001 symlink load error, got {:?}",
+        report.diagnostics
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+#[cfg(unix)]
+fn dangling_symlink_is_refused_not_skipped() {
+    // A dangling link (`symlink_metadata` still reports the link itself)
+    // is refused as a symlink load error: never skipped, never followed.
+    let dir = setup("dangling-symlink");
+    symlink(
+        &dir.join("does-not-exist.yaml"),
+        &dir.join("qa").join("DANGLING.yaml"),
+    );
+    let kb = KnowledgeBase::load(&dir).unwrap();
+    assert_eq!(kb.qa_cases.len(), 1, "dangling link must not be loaded");
+    assert_eq!(kb.qa_errors.len(), 1, "dangling link must be a load error");
+    assert!(
+        kb.qa_errors
+            .iter()
+            .all(|e| format!("{e}").contains("symlink")),
+        "{:?}",
+        kb.qa_errors
+    );
+    let report = validate(&dir);
+    assert!(!report.passed);
+    assert!(
+        report.diagnostics.iter().any(|d| d.rule == "KB009"
+            && d.severity == kb_core::Severity::Error
+            && d.file.ends_with("DANGLING.yaml")),
+        "expected KB009 symlink load error, got {:?}",
+        report.diagnostics
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+#[cfg(unix)]
+fn dir_level_symlinks_refused_in_qa_and_answers() {
+    // Dir-level symlinks in `qa/` and `answers/` are refused like entries:
+    // WalkDir never descends into them, so refusal keeps them diagnosed.
+    let dir = setup("dir-symlink-qa-answers");
+    let target = dir.join("outside-real");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("Q.yaml"), QA_ONE).unwrap();
+    std::fs::write(target.join("A.yaml"), ANSWER_ONE).unwrap();
+    symlink(&target, &dir.join("qa").join("subdir"));
+    symlink(&target, &dir.join("answers").join("subdir"));
+    let kb = KnowledgeBase::load(&dir).unwrap();
+    assert_eq!(kb.qa_cases.len(), 1, "must not descend into symlinked dir");
+    assert_eq!(kb.answers.len(), 1, "must not descend into symlinked dir");
+    assert_eq!(kb.qa_errors.len(), 1);
+    assert_eq!(kb.answer_errors.len(), 1);
+    let report = validate(&dir);
+    assert!(!report.passed);
+    for want in ["KB009", "KB013"] {
+        assert!(
+            report.diagnostics.iter().any(|d| d.rule == want
+                && d.severity == kb_core::Severity::Error
+                && d.message.contains("symlink")),
+            "expected {want} symlink load error, got {:?}",
+            report.diagnostics
+        );
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+#[cfg(unix)]
+fn symlinked_root_dir_is_refused_not_followed() {
+    // WalkDir root behavior: a symlinked content root would otherwise be
+    // descended into, loading files through the link. Refuse fail closed.
+    let dir = setup("symlink-root");
+    let target = dir.join("outside-real");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("S.md"), RULE).unwrap();
+    std::fs::remove_dir_all(dir.join("knowledge")).unwrap();
+    symlink(&target, &dir.join("knowledge"));
+    let kb = KnowledgeBase::load(&dir).unwrap();
+    assert_eq!(kb.entries.len(), 0, "must not load through symlinked root");
+    assert_eq!(
+        kb.entry_errors.len(),
+        1,
+        "symlinked root must be a load error"
+    );
+    assert!(
+        kb.entry_errors
+            .iter()
+            .all(|e| format!("{e}").contains("symlink")),
+        "{:?}",
+        kb.entry_errors
+    );
+    let report = validate(&dir);
+    assert!(!report.passed);
+    assert!(
+        report.diagnostics.iter().any(|d| d.rule == "KB001"
+            && d.severity == kb_core::Severity::Error
+            && d.message.contains("symlink")),
+        "expected KB001 symlink load error, got {:?}",
+        report.diagnostics
+    );
+    std::fs::remove_dir_all(&dir).ok();
 }
