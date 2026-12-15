@@ -102,12 +102,23 @@ pub struct ListFilter {
 pub struct ValidationReport {
     /// Number of record files examined.
     pub checked: usize,
-    /// Human-readable problems; empty means the store is healthy.
+    /// Structural problems: unparsable files, dangling references,
+    /// missing verification fields, and index drift. A non-empty list
+    /// means validation failed (exit 1 wherever the report is wired).
     pub errors: Vec<String>,
+    /// Currently-ineffective `verified` records (KB-R23): revoked or
+    /// disputed grounds, stale or incomplete pins, depth/cycle cutoff,
+    /// legacy fallback. Reads already refuse to serve these as valid, so
+    /// the store itself is not corrupt and warnings never fail validation
+    /// by themselves — they fail only under an explicit `--strict` /
+    /// `deny_warnings` policy (same contract as the knowledge-base
+    /// validator: errors fail, warnings stay warnings unless strict).
+    pub warnings: Vec<String>,
 }
 
 impl ValidationReport {
-    /// True when no problems were found.
+    /// True when no structural problems were found. Warnings are allowed:
+    /// use `warnings.is_empty()` for the strict (`deny_warnings`) check.
     pub fn is_ok(&self) -> bool {
         self.errors.is_empty()
     }
@@ -690,6 +701,18 @@ impl Store {
 
     /// Check every canonical file plus cross-references and the index.
     /// Never fails fast: all problems are collected into the report.
+    ///
+    /// Servability reuses the single read-time effectiveness assessment
+    /// ([`assess_effectiveness`], KB-R11/R19..R22) — no second computation
+    /// lives here. A `verified` record whose grounds are revoked,
+    /// disputed, stale-pinned, incompletely pinned, unconfirmed past the
+    /// depth/cycle bound, or legacy-fallen-back is reported as a *warning*
+    /// (reads already refuse to serve it as valid, but the store is not
+    /// corrupt: restore validity with re-verify, never by editing files
+    /// to match). Structural problems — unparsable files, dangling
+    /// references, missing verification fields, index drift — stay
+    /// *errors* (reindex for drift, fix files for the rest). Healthy
+    /// legacy records (pin-less but live) pass clean.
     pub fn validate(&self) -> Result<ValidationReport, StoreError> {
         let mut report = ValidationReport::default();
         let mut ids: BTreeMap<String, Record> = BTreeMap::new();
@@ -712,40 +735,17 @@ impl Store {
         report.checked = ids.len() + report.errors.len();
         for record in ids.values() {
             for evidence_id in &record.evidence {
-                match ids.get(evidence_id) {
-                    None => report.errors.push(format!(
+                // Dangling references stay errors in every status: no API
+                // deletes canonical files, so a missing target means
+                // out-of-band removal (an integrity violation), not a
+                // lifecycle state. Servability of a verified citer is
+                // additionally reported via the effectiveness warning
+                // below, which reuses the read-time assessment.
+                if !ids.contains_key(evidence_id) {
+                    report.errors.push(format!(
                         "record '{}' cites missing evidence id '{evidence_id}'",
                         record.id
-                    )),
-                    // A verified record must not rest on revoked grounds: an
-                    // invalidated or superseded evidence record cannot support
-                    // a current verification (KB-R05). A record under dispute
-                    // cannot ground a NEW verification either (Disputed stays
-                    // servable for reads, but the link needs re-verification
-                    // once the dispute resolves).
-                    Some(target)
-                        if record.status == Status::Verified
-                            && matches!(
-                                target.status,
-                                Status::Invalidated | Status::Superseded
-                            ) =>
-                    {
-                        report.errors.push(format!(
-                            "verified record '{}' cites revoked evidence id '{evidence_id}' (status {})",
-                            record.id,
-                            target.status.as_str()
-                        ));
-                    }
-                    Some(target)
-                        if record.status == Status::Verified
-                            && target.status == Status::Disputed =>
-                    {
-                        report.errors.push(format!(
-                            "verified record '{}' cites disputed evidence id '{evidence_id}'; re-verify after the dispute resolves",
-                            record.id
-                        ));
-                    }
-                    Some(_) => {}
+                    ));
                 }
             }
             if let Some(target) = &record.superseded_by {
@@ -766,6 +766,30 @@ impl Store {
                     report
                         .errors
                         .push(format!("verified record '{}' has no evidence", record.id));
+                }
+                // KB-R23: servability is the shared read-time assessment,
+                // not a separate validity computation. API-reachable
+                // ineffectiveness (revoked or disputed grounds, stale or
+                // incomplete pins, depth/cycle cutoff leaving the grounds
+                // unconfirmed, legacy fallback) warns — it never reads as
+                // corruption, and it never presents the record as valid:
+                // the warning states the record is not served as valid.
+                // Restore with re-verify (reindex only refreshes the
+                // index snapshot; index drift stays an error below).
+                let assessment = assess_effectiveness(record, &ids);
+                if !assessment.effective {
+                    let reason = assessment.reason.as_deref().unwrap_or("unknown reason");
+                    if assessment.legacy {
+                        report.warnings.push(format!(
+                            "verified record '{}' is currently ineffective (legacy verification without evidence pins): {reason} (not served as valid; re-verify to restore validity)",
+                            record.id
+                        ));
+                    } else {
+                        report.warnings.push(format!(
+                            "verified record '{}' is currently ineffective: {reason} (not served as valid; re-verify to restore validity)",
+                            record.id
+                        ));
+                    }
                 }
             }
         }

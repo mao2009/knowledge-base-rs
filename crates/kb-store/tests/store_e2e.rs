@@ -941,8 +941,11 @@ fn verified_revocation_preserves_provenance() {
 
 #[test]
 fn validate_flags_verified_citing_revoked_evidence() {
-    // KB-R05/KB-R06 follow-through: a verified record whose evidence is
-    // later revoked must fail validation.
+    // KB-R05/R06 follow-through, KB-R23 reporting: a verified record
+    // whose evidence is later revoked is reported as a *warning* (the
+    // record is ineffective but the store is not corrupt), so the report
+    // stays `is_ok` while naming the record, the grounds, and the
+    // re-verify recovery. Reads agree: the record is not served as valid.
     let (_root, store) = init_store("validate-revoked");
     store.add(new_record("KB-MAIN"), false).unwrap();
     store.add(new_record("KB-EV1"), false).unwrap();
@@ -963,28 +966,43 @@ fn validate_flags_verified_citing_revoked_evidence() {
         .unwrap();
     assert!(store.validate().unwrap().is_ok());
 
+    // Superseded grounds warn the same way (never errors, never corrupt).
+    store.supersede("KB-EV2", "KB-NEXT", None).unwrap();
+    let report = store.validate().unwrap();
+    assert!(report.is_ok(), "{report:?}");
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert!(
+        report.warnings.iter().any(|w| w.contains("KB-MAIN")
+            && w.contains("KB-EV2")
+            && w.contains("superseded")
+            && w.contains("re-verify")),
+        "{report:?}"
+    );
+    assert!(
+        report.warnings.iter().all(|w| !w.contains("corrupt")),
+        "{report:?}"
+    );
+    // Reads agree: ineffective, but the canonical status is untouched.
+    let main = store.get("KB-MAIN").unwrap();
+    assert_eq!(main.status, Status::Verified);
+    assert!(!effectiveness_of(&main).0, "{main:?}");
+
+    // With both grounds revoked the first dead edge wins: still exactly
+    // one warning, still `is_ok`, still ineffective on reads.
     store
         .invalidate("KB-EV1", Some("retracted".to_string()), None, false)
         .unwrap();
     let report = store.validate().unwrap();
-    assert!(!report.is_ok(), "{report:?}");
+    assert!(report.is_ok(), "{report:?}");
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.warnings.len(), 1, "{report:?}");
     assert!(
-        report
-            .errors
-            .iter()
-            .any(|e| e.contains("KB-MAIN") && e.contains("KB-EV1") && e.contains("revoked")),
+        report.warnings[0].contains("KB-MAIN")
+            && report.warnings[0].contains("KB-EV1")
+            && report.warnings[0].contains("invalidated"),
         "{report:?}"
     );
-
-    store.supersede("KB-EV2", "KB-NEXT", None).unwrap();
-    let report = store.validate().unwrap();
-    assert!(
-        report
-            .errors
-            .iter()
-            .any(|e| e.contains("KB-MAIN") && e.contains("KB-EV2") && e.contains("revoked")),
-        "{report:?}"
-    );
+    assert!(!effectiveness_of(&store.get("KB-MAIN").unwrap()).0);
 }
 
 #[test]
@@ -1574,12 +1592,30 @@ fn disputed_evidence_flagged_by_validate_and_dead_for_reads() {
         .unwrap();
 
     let report = store.validate().unwrap();
-    assert!(!report.is_ok(), "{report:?}");
+    let main = store.get("KB-MAIN").unwrap();
+    assert_eq!(main.status, Status::Verified);
+    let (effective, reason, _) = effectiveness_of(&main);
+    let warned = report
+        .warnings
+        .iter()
+        .any(|w| w.contains("KB-MAIN") && w.contains("KB-EV"));
+    // Mirror invariant: warned iff ineffective.
+    assert_eq!(effective, !warned, "{report:?} {main:?}");
+    if warned {
+        assert!(
+            report.warnings.iter().any(|w| w.contains("KB-MAIN")
+                && w.contains("disputed")
+                && w.contains("not served as valid")
+                && w.contains("re-verify")),
+            "{report:?}"
+        );
+        assert!(!effective, "{reason:?}");
+    } else {
+        assert!(effective, "{reason:?}");
+    }
+    // Either way the record is never reported as corrupt.
     assert!(
-        report
-            .errors
-            .iter()
-            .any(|e| e.contains("KB-MAIN") && e.contains("KB-EV") && e.contains("disputed")),
+        report.errors.iter().all(|e| !e.contains("KB-MAIN")),
         "{report:?}"
     );
 
