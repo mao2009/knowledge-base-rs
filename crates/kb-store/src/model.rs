@@ -153,6 +153,126 @@ pub struct Verification {
     /// Optional note (also carries invalidation reasons).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Evidence identity pins captured at verify time (KB-R12): one pin
+    /// per evidence ID, each `(id, generation, content-hash)`.
+    ///
+    /// Records written before pinning carry `None` (legacy): readers fall
+    /// back to the live-status check and report `Effectiveness.legacy`.
+    /// Import resets `generation`, so the content hash is the real identity
+    /// across an export/import roundtrip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_pins: Option<Vec<EvidencePin>>,
+}
+
+/// Identity pin for one evidence record, captured at verify time (KB-R12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidencePin {
+    /// Evidence record ID.
+    pub id: String,
+    /// Evidence `generation` at verify time (reset by import; the hash
+    /// below is the real identity when generations disagree).
+    pub generation: u64,
+    /// Stable content hash of the evidence record at verify time
+    /// (see [`content_hash`]).
+    pub content_hash: String,
+}
+
+/// Read-time currency of a `verified` record (KB-R11).
+///
+/// Never persisted: [`Record::front_matter`] omits it, so canonical files
+/// are untouched and effectiveness is recomputed on every read (no cache).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Effectiveness {
+    /// False when the record must not be served as currently-valid
+    /// `verified` (dead evidence: missing / invalidated / superseded /
+    /// changed since verification).
+    #[serde(default)]
+    pub effective: bool,
+    /// Machine-readable dead-evidence reason; present only when
+    /// `effective` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// True when the verification predates evidence pins (legacy record):
+    /// `effective` was decided by the live-status fallback.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub legacy: bool,
+}
+
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
+/// Stable content hash of a record's content fields (KB-R12).
+///
+/// FNV-1a over 64 bits (`std` only, no new deps), rendered as 16 lowercase
+/// hex digits. Covers the content identity of an evidence record: kind,
+/// title, project, tags, sources, issues, prs, commits, method, evidence,
+/// related, supersedes, superseded_by, body, and schema version.
+///
+/// Deliberately excluded: `generation` / `created_at` / `updated_at`
+/// (mutable bookkeeping), `status` and `verification` (an evidence record
+/// under `disputed` investigation stays servable as grounds — dispute is
+/// non-terminal — so disputing evidence must not by itself read as a
+/// content change).
+///
+/// Each field is length-prefixed so concatenations cannot collide.
+pub fn content_hash(record: &Record) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        // Length prefix first, then the bytes themselves.
+        let len = bytes.len() as u64;
+        for byte in len.to_le_bytes().iter().chain(bytes.iter()) {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(record.id.as_bytes());
+    mix(record.kind.as_str().as_bytes());
+    mix(record.title.as_bytes());
+    mix(record.project.as_bytes());
+    for tag in &record.tags {
+        mix(tag.as_bytes());
+    }
+    mix(b"\0tags");
+    for source in &record.sources {
+        mix(source.as_bytes());
+    }
+    mix(b"\0sources");
+    for issue in &record.issues {
+        mix(issue.as_bytes());
+    }
+    mix(b"\0issues");
+    for pr in &record.prs {
+        mix(pr.as_bytes());
+    }
+    mix(b"\0prs");
+    for commit in &record.commits {
+        mix(commit.as_bytes());
+    }
+    mix(b"\0commits");
+    if let Some(method) = &record.method {
+        mix(method.as_bytes());
+    }
+    mix(b"\0method");
+    for evidence in &record.evidence {
+        mix(evidence.as_bytes());
+    }
+    mix(b"\0evidence");
+    for related in &record.related {
+        mix(related.as_bytes());
+    }
+    mix(b"\0related");
+    if let Some(supersedes) = &record.supersedes {
+        mix(supersedes.as_bytes());
+    }
+    mix(b"\0supersedes");
+    if let Some(superseded_by) = &record.superseded_by {
+        mix(superseded_by.as_bytes());
+    }
+    mix(b"\0superseded_by");
+    mix(record.body.as_bytes());
+    mix(&record.schema_version.to_le_bytes());
+    format!("{hash:016x}")
 }
 
 /// YAML front-matter of a canonical record file.
@@ -230,6 +350,11 @@ pub struct Record {
     /// Markdown body. Excluded from the YAML front-matter block.
     #[serde(default)]
     pub body: String,
+    /// Read-time effectiveness (KB-R11). Always `None` in canonical files:
+    /// set only by store read paths (`get`/`list`/`search`) and stripped on
+    /// import. Additive for JSON consumers; old payloads parse via default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effectiveness: Option<Effectiveness>,
 }
 
 impl Record {
@@ -256,6 +381,7 @@ impl Record {
             supersedes: self.supersedes.clone(),
             superseded_by: self.superseded_by.clone(),
             verification: self.verification.clone(),
+            // Effectiveness is read-time only and never persisted (KB-R11).
         }
     }
 
@@ -312,6 +438,8 @@ impl Record {
             superseded_by: fm.superseded_by,
             verification: fm.verification,
             body,
+            // Canonical files never carry read-time state.
+            effectiveness: None,
         })
     }
 
@@ -465,6 +593,7 @@ mod tests {
             supersedes: None,
             superseded_by: None,
             verification: None,
+            effectiveness: None,
             body: "Body with --- inside\nand more.\n".to_string(),
         };
         let rendered = record.render_canonical().unwrap();

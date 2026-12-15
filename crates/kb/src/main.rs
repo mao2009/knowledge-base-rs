@@ -723,19 +723,25 @@ fn format_list_text(rows: &[(&str, Kind, Status, &str)]) -> String {
 }
 
 /// Render search hits as JSON (`SearchHit` has no `Serialize` impl by design,
-/// so the snapshot is built field by field).
+/// so the snapshot is built field by field). Effectiveness flags (KB-R11)
+/// are additive: old consumers ignore the new keys.
 fn search_hits_json(hits: &[kb_store::SearchHit]) -> serde_json::Value {
     serde_json::Value::Array(
         hits.iter()
             .map(|hit| {
-                serde_json::json!({
+                let mut item = serde_json::json!({
                     "id": hit.id,
                     "title": hit.title,
                     "kind": hit.kind.as_str(),
                     "status": hit.status.as_str(),
                     "sources": hit.sources,
                     "snippet": hit.snippet,
-                })
+                    "effective": hit.effective,
+                });
+                if let Some(reason) = &hit.effectiveness_reason {
+                    item["effectiveness_reason"] = serde_json::Value::String(reason.clone());
+                }
+                item
             })
             .collect(),
     )
@@ -766,6 +772,16 @@ fn format_record_text(record: &kb_store::Record) -> String {
     }
     if let Some(target) = &record.superseded_by {
         out.push_str(&format!("\nsuperseded_by: {target}"));
+    }
+    // Read-time currency (KB-R11): only ineffective verifications add a
+    // line, so effective records render exactly as before.
+    if let Some(effectiveness) = &record.effectiveness {
+        if !effectiveness.effective {
+            out.push_str(&format!(
+                "\neffectiveness: ineffective ({})",
+                effectiveness.reason.as_deref().unwrap_or("dead evidence")
+            ));
+        }
     }
     out.push_str(&format!("\n---\n{}", record.body));
     out

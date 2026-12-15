@@ -20,8 +20,8 @@ use crate::error::StoreError;
 use crate::index::{Index, INDEX_VERSION};
 use crate::lock::LockGuard;
 use crate::model::{
-    can_transition, filename_for, is_content_frozen, validate_id, Kind, Record, Status,
-    Verification, CURRENT_SCHEMA_VERSION,
+    can_transition, content_hash, filename_for, is_content_frozen, validate_id, Effectiveness,
+    EvidencePin, Kind, Record, Status, Verification, CURRENT_SCHEMA_VERSION,
 };
 use crate::search::{self, SearchHit, SearchQuery};
 use crate::secrets::record_contains_secret;
@@ -251,6 +251,7 @@ impl Store {
             supersedes: None,
             superseded_by: None,
             verification: None,
+            effectiveness: None,
             body: input.body,
         };
         self.check_record_writable(&record, allow_secrets)?;
@@ -258,15 +259,33 @@ impl Store {
         Ok(record)
     }
 
-    /// Read a record by ID.
+    /// Read a record by ID, with its read-time effectiveness attached
+    /// (KB-R11). Canonical content is never mutated: the `effectiveness`
+    /// field is computed on the returned copy only.
     pub fn get(&self, id: &str) -> Result<Record, StoreError> {
         let path = self.record_path(id)?;
-        self.read_record(&path, Some(id))
+        let mut record = self.read_record(&path, Some(id))?;
+        if record.status == Status::Verified {
+            let all = self.read_all_map()?;
+            record.effectiveness = Some(assess_effectiveness(&record, &all));
+        }
+        Ok(record)
     }
 
-    /// List records matching `filter`, ordered by ID.
+    /// List records matching `filter`, ordered by ID, each `verified`
+    /// record carrying its read-time effectiveness (KB-R11). Records are
+    /// never excluded here; callers serving limited-verified views (e.g.
+    /// MCP `get_verified_decisions`) filter on `effectiveness.effective`.
     pub fn list(&self, filter: &ListFilter) -> Result<Vec<Record>, StoreError> {
         let mut records = self.read_all_sorted()?;
+        // Effectiveness evidence must resolve against the whole store, not
+        // the filtered subset (a filter may exclude the evidence itself).
+        let all: Option<BTreeMap<String, Record>> =
+            if records.iter().any(|r| r.status == Status::Verified) {
+                Some(records.iter().map(|r| (r.id.clone(), r.clone())).collect())
+            } else {
+                None
+            };
         records.retain(|record| {
             if !filter.kinds.is_empty() && !filter.kinds.contains(&record.kind) {
                 return false;
@@ -286,6 +305,13 @@ impl Store {
             }
             true
         });
+        if let Some(all) = &all {
+            for record in &mut records {
+                if record.status == Status::Verified {
+                    record.effectiveness = Some(assess_effectiveness(record, all));
+                }
+            }
+        }
         Ok(records)
     }
 
@@ -365,6 +391,18 @@ impl Store {
 
     /// Promote a record to `verified`. Requires a real method plus at least
     /// one existing evidence ID; self-claims and self-evidence are refused.
+    ///
+    /// Evidence gates (KB-R11/R12, Disputed-as-evidence): `invalidated` and
+    /// `superseded` evidence is refused as revoked grounds, and `disputed`
+    /// evidence is refused as grounds for a *new* verification (re-verify
+    /// after the dispute resolves); `unverified` evidence stays allowed so
+    /// promotion never becomes a verified-only circularity.
+    ///
+    /// At verify time the identity `(id, generation, content-hash)` of every
+    /// evidence record is pinned into the verification (KB-R12). Verifying
+    /// an already-`verified` record (re-verify) refreshes method, evidence
+    /// and pins instead of failing as a no-op transition, so validity can
+    /// be restored after evidence changes; the record body stays frozen.
     pub fn verify(&self, id: &str, req: VerifyRequest) -> Result<Record, StoreError> {
         let allow_secrets = req.allow_secrets;
         let method = req.method.trim().to_string();
@@ -379,6 +417,7 @@ impl Store {
         let path = self.record_path(id)?;
         let mut record = self.read_record(&path, Some(id))?;
         check_generation(&record, req.if_generation)?;
+        let mut pins = Vec::with_capacity(req.evidence.len());
         for evidence_id in &req.evidence {
             if evidence_id == id {
                 return Err(StoreError::SelfClaim(format!(
@@ -394,14 +433,32 @@ impl Store {
             let evidence = self
                 .read_record(&evidence_path, Some(evidence_id))
                 .map_err(|_| StoreError::UnknownEvidence(evidence_id.clone()))?;
-            // Revoked records cannot ground a current verification, while
-            // unverified (and disputed) evidence stays allowed: promotion
+            // Revoked records cannot ground a current verification, and a
+            // record under dispute cannot ground a NEW verification, while
+            // unverified (and verified) evidence stays allowed: promotion
             // must not become a verified-only circularity.
             if matches!(evidence.status, Status::Invalidated | Status::Superseded) {
                 return Err(StoreError::RevokedEvidence(evidence_id.clone()));
             }
+            if evidence.status == Status::Disputed {
+                return Err(StoreError::DisputedEvidence(evidence_id.clone()));
+            }
+            // Pin the evidence identity at verify time (KB-R12).
+            pins.push(EvidencePin {
+                id: evidence_id.clone(),
+                generation: evidence.generation,
+                content_hash: content_hash(&evidence),
+            });
         }
-        self.transition_unlocked(&mut record, Status::Verified, req.if_generation)?;
+        if record.status == Status::Verified {
+            // Re-verify: refresh grounds on an already-verified record.
+            // Not a state-machine edge (Verified -> Verified is refused),
+            // just new pins plus bookkeeping; the body stays frozen.
+            record.generation += 1;
+            record.updated_at = now_rfc3339();
+        } else {
+            self.transition_unlocked(&mut record, Status::Verified, None)?;
+        }
         let now = now_rfc3339();
         record.method = Some(method.clone());
         record.evidence = req.evidence;
@@ -410,6 +467,7 @@ impl Store {
             verifier: req.verifier,
             verified_at: Some(now),
             note: req.note,
+            evidence_pins: Some(pins),
         });
         self.check_record_writable(&record, allow_secrets)?;
         self.write_record_unlocked(&record)?;
@@ -442,6 +500,7 @@ impl Store {
                         verifier: None,
                         verified_at: Some(now_rfc3339()),
                         note: Some(note),
+                        evidence_pins: None,
                     });
                 }
             }
@@ -477,6 +536,7 @@ impl Store {
                     verifier: None,
                     verified_at: Some(now_rfc3339()),
                     note: reason,
+                    evidence_pins: None,
                 });
             }
         }
@@ -507,9 +567,34 @@ impl Store {
     }
 
     /// Substring search over the canonical files with verified-first ranking.
+    ///
+    /// Ineffective `verified` records (KB-R11: dead evidence) are demoted to
+    /// the unverified rank and flagged on the hit (`effective: false` plus
+    /// the dead-evidence reason); every hit carries its assessment.
     pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, StoreError> {
         let records = self.read_all_sorted()?;
-        Ok(search::apply(&records, query))
+        let all: BTreeMap<String, Record> =
+            records.iter().map(|r| (r.id.clone(), r.clone())).collect();
+        let mut hits = search::apply(&records, query);
+        for hit in &mut hits {
+            if hit.status == Status::Verified {
+                if let Some(record) = all.get(&hit.id) {
+                    let assessment = assess_effectiveness(record, &all);
+                    hit.effective = assessment.effective;
+                    hit.effectiveness_reason = assessment.reason;
+                }
+            }
+        }
+        // Stable demotion: ineffective verified hits sink to the unverified
+        // bucket, preserving apply()'s order (recency, then ID) inside it.
+        hits.sort_by_key(|hit| {
+            if hit.status == Status::Verified && !hit.effective {
+                search::status_rank(Status::Unverified)
+            } else {
+                search::status_rank(hit.status)
+            }
+        });
+        Ok(hits)
     }
 
     /// Rebuild `.kb/index.json` from the canonical files.
@@ -576,7 +661,10 @@ impl Store {
                     )),
                     // A verified record must not rest on revoked grounds: an
                     // invalidated or superseded evidence record cannot support
-                    // a current verification (KB-R05).
+                    // a current verification (KB-R05). A record under dispute
+                    // cannot ground a NEW verification either (Disputed stays
+                    // servable for reads, but the link needs re-verification
+                    // once the dispute resolves).
                     Some(target)
                         if record.status == Status::Verified
                             && matches!(
@@ -588,6 +676,15 @@ impl Store {
                             "verified record '{}' cites revoked evidence id '{evidence_id}' (status {})",
                             record.id,
                             target.status.as_str()
+                        ));
+                    }
+                    Some(target)
+                        if record.status == Status::Verified
+                            && target.status == Status::Disputed =>
+                    {
+                        report.errors.push(format!(
+                            "verified record '{}' cites disputed evidence id '{evidence_id}'; re-verify after the dispute resolves",
+                            record.id
                         ));
                     }
                     Some(_) => {}
@@ -724,6 +821,15 @@ impl Store {
         }
         records.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(records)
+    }
+
+    /// All canonical files keyed by ID (for effectiveness resolution).
+    fn read_all_map(&self) -> Result<BTreeMap<String, Record>, StoreError> {
+        Ok(self
+            .read_all_sorted()?
+            .into_iter()
+            .map(|record| (record.id.clone(), record))
+            .collect())
     }
 
     /// Canonical `*.md` files directly under the knowledge directory.
@@ -975,6 +1081,126 @@ fn check_generation(record: &Record, if_generation: Option<u64>) -> Result<(), S
         }
     }
     Ok(())
+}
+
+/// Maximum evidence-chain depth for effectiveness resolution (KB-R11).
+///
+/// Chains deeper than this are treated as effective (no evidence of
+/// deadness seen within the bound); the bound only stops pathological or
+/// adversarial graphs, since every hop re-reads from the same map.
+const MAX_EFFECTIVENESS_DEPTH: usize = 32;
+
+/// Read-time effectiveness of a `verified` record (KB-R11).
+///
+/// Pure recomputation over `all` (no cache, no writes): a verified record
+/// is effective only while every cited evidence record is present, live
+/// (`invalidated`/`superseded` deaden; `disputed` stays servable because
+/// dispute is non-terminal), transitively effective, and — when verify-time
+/// pins exist — content-identical to the pin (KB-R12). Records verified
+/// before pinning fall back to the live-status check and report
+/// `legacy: true`. Reference cycles resolve as effective along the cyclic
+/// path (visited set), so mutually-citing verifications cannot hang or
+/// falsely deaden each other.
+fn assess_effectiveness(record: &Record, all: &BTreeMap<String, Record>) -> Effectiveness {
+    debug_assert_eq!(record.status, Status::Verified);
+    let mut visiting = Vec::new();
+    let legacy = record
+        .verification
+        .as_ref()
+        .and_then(|v| v.evidence_pins.as_ref())
+        .is_none();
+    match check_evidence(record, all, &mut visiting, 0) {
+        None => Effectiveness {
+            effective: true,
+            reason: None,
+            legacy,
+        },
+        Some(reason) => Effectiveness {
+            effective: false,
+            reason: Some(reason),
+            legacy,
+        },
+    }
+}
+
+/// Dead-evidence reason for `record`, or `None` when it stays servable.
+/// `visiting` is the current resolution path (cycle guard); `depth` is
+/// bounded by [`MAX_EFFECTIVENESS_DEPTH`].
+fn check_evidence(
+    record: &Record,
+    all: &BTreeMap<String, Record>,
+    visiting: &mut Vec<String>,
+    depth: usize,
+) -> Option<String> {
+    visiting.push(record.id.clone());
+    let outcome = check_evidence_inner(record, all, visiting, depth);
+    visiting.pop();
+    outcome
+}
+
+fn check_evidence_inner(
+    record: &Record,
+    all: &BTreeMap<String, Record>,
+    visiting: &mut Vec<String>,
+    depth: usize,
+) -> Option<String> {
+    let pins: BTreeMap<&str, &EvidencePin> = record
+        .verification
+        .as_ref()
+        .and_then(|v| v.evidence_pins.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .map(|pin| (pin.id.as_str(), pin))
+        .collect();
+    for evidence_id in &record.evidence {
+        let Some(evidence) = all.get(evidence_id) else {
+            return Some(format!(
+                "evidence '{evidence_id}' is missing (cited by '{}')",
+                record.id
+            ));
+        };
+        match evidence.status {
+            Status::Invalidated | Status::Superseded => {
+                return Some(format!(
+                    "evidence '{evidence_id}' is {} (cited by '{}')",
+                    evidence.status.as_str(),
+                    record.id
+                ));
+            }
+            // Disputed evidence stays servable for reads: dispute is
+            // non-terminal (it can still return to verified), so unlike
+            // revocation it never deadens current readers. It cannot
+            // ground NEW verifications (see Store::verify).
+            Status::Disputed | Status::Unverified => {}
+            Status::Verified => {
+                if visiting.contains(evidence_id) || depth >= MAX_EFFECTIVENESS_DEPTH {
+                    // Cycle or bound reached: no deadness observed along
+                    // this path, so stay servable rather than hang or
+                    // falsely deaden mutually-citing verifications.
+                    continue;
+                }
+                if let Some(inner) = check_evidence(evidence, all, visiting, depth + 1) {
+                    return Some(format!(
+                        "evidence '{evidence_id}' is not currently effective: {inner}"
+                    ));
+                }
+            }
+        }
+        // Pin check (KB-R12): the content hash is the real identity — a
+        // generation skew alone (e.g. import resetting generation to 0)
+        // stays effective while the content is identical. A hash mismatch
+        // means the evidence changed since verification: re-verify.
+        if let Some(pin) = pins.get(evidence_id.as_str()) {
+            let current = content_hash(evidence);
+            if pin.content_hash != current {
+                return Some(format!(
+                    "evidence '{evidence_id}' changed since verification of '{}' (re-verify to restore validity)",
+                    record.id
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// Refuse bare self-claim methods on `verify`.

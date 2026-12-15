@@ -81,6 +81,7 @@ fn clean_record(id: &str) -> Record {
         superseded_by: None,
         verification: None,
         body: format!("Body of {id} about secure boot order."),
+        effectiveness: None,
     }
 }
 
@@ -163,6 +164,7 @@ fn inject_record(record: &mut Record, field: &str) {
                 verifier: Some(secret),
                 verified_at: None,
                 note: None,
+                evidence_pins: None,
             });
         }
         "note" => {
@@ -171,6 +173,7 @@ fn inject_record(record: &mut Record, field: &str) {
                 verifier: None,
                 verified_at: None,
                 note: Some(secret),
+                evidence_pins: None,
             });
         }
         other => panic!("unknown import field {other}"),

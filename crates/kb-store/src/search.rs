@@ -44,13 +44,22 @@ pub struct SearchHit {
     pub sources: Vec<String>,
     /// Leading slice of the body (at most [`SNIPPET_CHARS`] characters).
     pub snippet: String,
+    /// Read-time effectiveness (KB-R11). `true` unless the hit is a
+    /// `verified` record with dead evidence; set by [`crate::Store::search`]
+    /// (plain [`apply`] leaves the default `true`).
+    pub effective: bool,
+    /// Dead-evidence reason; present only when `effective` is false.
+    pub effectiveness_reason: Option<String>,
 }
 
 /// Maximum snippet length in characters.
 pub const SNIPPET_CHARS: usize = 160;
 
 /// Rank bucket: verified first, terminal states last.
-fn status_rank(status: Status) -> u8 {
+///
+/// `pub(crate)` so [`crate::Store::search`] can demote ineffective verified
+/// hits into the unverified bucket while keeping this ranking stable.
+pub(crate) fn status_rank(status: Status) -> u8 {
     match status {
         Status::Verified => 0,
         Status::Disputed => 1,
@@ -129,6 +138,11 @@ pub fn apply(records: &[Record], query: &SearchQuery) -> Vec<SearchHit> {
                 status: record.status,
                 sources: record.sources.clone(),
                 snippet,
+                // Store::search overwrites both fields from the
+                // effectiveness assessment; direct apply() callers see the
+                // neutral default (effective, no reason).
+                effective: true,
+                effectiveness_reason: None,
             },
             record.updated_at.clone(),
         ));
@@ -179,6 +193,7 @@ mod tests {
             supersedes: None,
             superseded_by: None,
             verification: None,
+            effectiveness: None,
             body: body.to_string(),
         }
     }

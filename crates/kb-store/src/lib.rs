@@ -21,8 +21,8 @@ pub use error::StoreError;
 pub use index::{Index, IndexEntry};
 pub use lock::LockGuard;
 pub use model::{
-    can_transition, is_content_frozen, validate_id, Kind, Record, Status, Verification,
-    CURRENT_SCHEMA_VERSION,
+    can_transition, content_hash, is_content_frozen, validate_id, Effectiveness, EvidencePin, Kind,
+    Record, Status, Verification, CURRENT_SCHEMA_VERSION,
 };
 pub use search::{SearchHit, SearchQuery};
 pub use store::{
