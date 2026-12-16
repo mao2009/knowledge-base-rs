@@ -46,6 +46,19 @@ pub enum LoadError {
     },
 }
 
+impl LoadError {
+    /// Path the error is about (for diagnostics and machine-readable output).
+    pub fn path(&self) -> &str {
+        match self {
+            Self::Io { path, .. }
+            | Self::Rejected { path, .. }
+            | Self::Walk { path }
+            | Self::Entry { path, .. }
+            | Self::Yaml { path, .. } => path,
+        }
+    }
+}
+
 /// Per-file read cap: absurdly large files are refused as load errors
 /// (fail closed) instead of being read into memory.
 pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;

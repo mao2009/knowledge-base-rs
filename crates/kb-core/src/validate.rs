@@ -10,6 +10,7 @@
 use crate::answers::Answer;
 use crate::contract::{KnowledgeContract, ALLOWED_RELATIONS, ALLOWED_STATUSES};
 use crate::entry::{EntryStatus, KnowledgeEntry, Relation};
+use crate::error::ErrorClass;
 use crate::graph::{find_cycles, outgoing_targets};
 use crate::loader::KnowledgeBase;
 use crate::qa::QaCase;
@@ -85,16 +86,48 @@ pub struct ValidationReport {
     pub errors: usize,
     pub warnings: usize,
     pub passed: bool,
+    /// Distinct classes of the load errors folded into `diagnostics`, sorted
+    /// by name and de-duplicated. Omitted from JSON when empty.
+    ///
+    /// `io_error` marks I/O or policy origin (unreadable content dir,
+    /// refused symlink/oversize/non-regular file, failed walk): the
+    /// KB001/KB009/KB013 diagnostic is the knowledge-integrity symptom, not
+    /// a knowledge claim. Parse-origin load errors classify as
+    /// `knowledge_violation`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub error_kinds: Vec<ErrorClass>,
+}
+
+impl ValidationReport {
+    /// Machine-readable verdict: `passed` | `knowledge_violation` | `error`.
+    ///
+    /// `error` means "cannot verify": at least one load error was folded in
+    /// (`error_kinds` non-empty), so a pass or a rule violation cannot be
+    /// trusted. It wins over `passed` and over KB diagnostics, which all stay
+    /// in the report. Exit codes are unchanged and independent: 0 for a clean
+    /// report, 1 for a violation or an unverifiable report, 2 for a fatal
+    /// error envelope.
+    pub fn outcome(&self) -> &'static str {
+        ErrorClass::report_outcome(self.passed, &self.error_kinds)
+    }
 }
 
 pub fn validate(kb: &KnowledgeBase, contract: &KnowledgeContract) -> ValidationReport {
+    // Record load-error origins before they are flattened into diagnostics:
+    // a KB001/KB009/KB013 diagnostic must not hide an I/O failure.
+    let error_kinds = ErrorClass::load_error_kinds(
+        kb.entry_errors
+            .iter()
+            .chain(&kb.qa_errors)
+            .chain(&kb.answer_errors),
+    );
     let mut diagnostics = Vec::new();
 
     // Surface load failures first (fail closed).
     for e in &kb.entry_errors {
         diagnostics.push(Diagnostic::error(
             "KB001",
-            &load_error_path(e),
+            e.path(),
             "",
             format!("knowledge entry cannot be parsed and is excluded from the graph: {e}"),
             "Fix the front-matter so the entry participates in validation, or delete the file.",
@@ -103,7 +136,7 @@ pub fn validate(kb: &KnowledgeBase, contract: &KnowledgeContract) -> ValidationR
     for e in &kb.qa_errors {
         diagnostics.push(Diagnostic::error(
             "KB009",
-            &load_error_path(e),
+            e.path(),
             "",
             format!("QA case cannot be parsed: {e}"),
             "Fix the qa/*.yaml file so the regression contract is enforceable.",
@@ -112,7 +145,7 @@ pub fn validate(kb: &KnowledgeBase, contract: &KnowledgeContract) -> ValidationR
     for e in &kb.answer_errors {
         diagnostics.push(Diagnostic::error(
             "KB013",
-            &load_error_path(e),
+            e.path(),
             "",
             format!("recorded answer cannot be parsed: {e}"),
             "Fix the answers/*.yaml file so answer claims are checkable.",
@@ -147,16 +180,7 @@ pub fn validate(kb: &KnowledgeBase, contract: &KnowledgeContract) -> ValidationR
         errors,
         warnings,
         passed,
-    }
-}
-
-fn load_error_path(e: &crate::loader::LoadError) -> String {
-    match e {
-        crate::loader::LoadError::Io { path, .. } => path.clone(),
-        crate::loader::LoadError::Walk { path } => path.clone(),
-        crate::loader::LoadError::Entry { path, .. } => path.clone(),
-        crate::loader::LoadError::Yaml { path, .. } => path.clone(),
-        crate::loader::LoadError::Rejected { path, .. } => path.clone(),
+        error_kinds,
     }
 }
 

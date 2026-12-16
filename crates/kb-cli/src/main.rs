@@ -6,6 +6,7 @@ use kb_core::{
     coverage, explain, graph,
     loader::KnowledgeBase,
     validate::{self, Severity, ValidationReport},
+    ErrorClass,
 };
 use std::path::{Path, PathBuf};
 
@@ -91,27 +92,107 @@ enum Cmd {
     },
 }
 
+impl Cmd {
+    /// Output format of the selected subcommand (`init` has no format flag).
+    fn format(&self) -> Format {
+        match self {
+            Self::Init { .. } => Format::Text,
+            Self::Validate { format, .. }
+            | Self::ValidateContract { format }
+            | Self::Coverage { format }
+            | Self::List { format, .. }
+            | Self::Explain { format, .. }
+            | Self::Evidence { format, .. }
+            | Self::Impact { format, .. }
+            | Self::VerifyAnswers { format, .. } => *format,
+        }
+    }
+}
+
+/// Structured CLI failure.
+///
+/// `kind` is the stable machine-readable contract for consumers; `message`
+/// is human-only and may change freely. `exit_code` preserves the historical
+/// exit status of each failure site.
+#[derive(Debug)]
+struct CliError {
+    kind: ErrorClass,
+    message: String,
+    path: Option<String>,
+    exit_code: i32,
+}
+
+impl CliError {
+    fn new(
+        kind: ErrorClass,
+        message: impl Into<String>,
+        path: Option<String>,
+        exit_code: i32,
+    ) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            path,
+            exit_code,
+        }
+    }
+
+    /// One deterministic JSON envelope, emitted on stdout for `--format json`.
+    ///
+    /// `outcome` uses the same vocabulary as a validation report; envelopes
+    /// are always error outcomes, so consumers can switch on it uniformly.
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "outcome": self.kind.outcome(),
+            "error": {
+                "kind": self.kind.as_str(),
+                "message": self.message,
+                "path": self.path,
+                "exit_code": self.exit_code,
+            }
+        })
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
+    let format = cli.cmd.format();
     let code = match run(cli) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("knowledge-base: error: {e}");
-            2
+            // Keep the human line on stderr; JSON consumers get the envelope.
+            eprintln!("knowledge-base: error: {}", e.message);
+            if matches!(format, Format::Json) {
+                println!("{}", serde_json::to_string_pretty(&e.to_json()).unwrap());
+            }
+            e.exit_code
         }
     };
     std::process::exit(code);
 }
 
-fn load_kb(root: &Path) -> Result<(KnowledgeBase, KnowledgeContract), String> {
-    let kb = KnowledgeBase::load(root).map_err(|e| format!("cannot load knowledge base: {e}"))?;
+fn load_kb(root: &Path) -> Result<(KnowledgeBase, KnowledgeContract), CliError> {
+    let kb = KnowledgeBase::load(root).map_err(|e| {
+        CliError::new(
+            ErrorClass::from_load_error(&e),
+            format!("cannot load knowledge base: {e}"),
+            Some(e.path().to_string()),
+            2,
+        )
+    })?;
     let contract_path = root.join(kb_core::contract::CONTRACT_FILE_NAME);
-    let contract =
-        KnowledgeContract::load(&contract_path).map_err(|e| format!("invalid contract: {e}"))?;
+    let contract = KnowledgeContract::load(&contract_path).map_err(|e| {
+        CliError::new(
+            ErrorClass::from_contract_error(&e),
+            format!("invalid contract: {e}"),
+            Some(contract_path.display().to_string()),
+            2,
+        )
+    })?;
     Ok((kb, contract))
 }
 
-fn run(cli: Cli) -> Result<i32, String> {
+fn run(cli: Cli) -> Result<i32, CliError> {
     match cli.cmd {
         Cmd::Init { path } => init(&path),
         Cmd::Validate { format, strict } => {
@@ -134,14 +215,28 @@ fn run(cli: Cli) -> Result<i32, String> {
                     Ok(0)
                 }
                 Err(e) => {
+                    let error = CliError::new(
+                        ErrorClass::from_contract_error(&e),
+                        e.to_string(),
+                        Some(path.display().to_string()),
+                        // Kept at 1 in this PR: aligning it with `validate`
+                        // (invalid contract = 2) is an Owner decision.
+                        1,
+                    );
                     emit(
                         format,
-                        &serde_json::json!({"contract": path.display().to_string(), "valid": false, "error": e.to_string()}),
+                        &serde_json::json!({
+                            "contract": path.display().to_string(),
+                            "valid": false,
+                            "error": error.message,
+                            "error_kind": error.kind.as_str(),
+                            "exit_code": error.exit_code,
+                        }),
                     );
                     if !matches!(format, Format::Json) {
                         eprintln!("contract invalid: {e}");
                     }
-                    Ok(1)
+                    Ok(error.exit_code)
                 }
             }
         }
@@ -206,8 +301,11 @@ fn run(cli: Cli) -> Result<i32, String> {
                     }
                     Ok(0)
                 }
-                None => Err(format!(
-                    "unknown knowledge id '{id}' (UNKNOWN: no such entry)"
+                None => Err(CliError::new(
+                    ErrorClass::ExecutionError,
+                    format!("unknown knowledge id '{id}' (UNKNOWN: no such entry)"),
+                    None,
+                    2,
                 )),
             }
         }
@@ -236,8 +334,11 @@ fn run(cli: Cli) -> Result<i32, String> {
                     }
                     Ok(0)
                 }
-                None => Err(format!(
-                    "unknown knowledge id '{id}' (UNKNOWN: no such entry)"
+                None => Err(CliError::new(
+                    ErrorClass::ExecutionError,
+                    format!("unknown knowledge id '{id}' (UNKNOWN: no such entry)"),
+                    None,
+                    2,
                 )),
             }
         }
@@ -257,8 +358,11 @@ fn run(cli: Cli) -> Result<i32, String> {
                 }
                 Ok(0)
             } else {
-                Err(format!(
-                    "unknown knowledge id '{id}' (UNKNOWN: no such entry)"
+                Err(CliError::new(
+                    ErrorClass::ExecutionError,
+                    format!("unknown knowledge id '{id}' (UNKNOWN: no such entry)"),
+                    None,
+                    2,
                 ))
             }
         }
@@ -281,6 +385,13 @@ fn run(cli: Cli) -> Result<i32, String> {
             if (strict || contract.validation.deny_warnings) && warnings > 0 {
                 passed = false;
             }
+            // Carry every load error of the run, not only the QA/answer ones:
+            // an unreadable knowledge/ dir is invisible in the filtered
+            // diagnostics but still means the answers cannot be verified.
+            let error_kinds = report.error_kinds.clone();
+            // An unverifiable run is never a clean pass and never a plain
+            // knowledge violation; it keeps exit 1 (see `exit_code`).
+            passed = passed && error_kinds.is_empty();
             let sub = ValidationReport {
                 kb_root: report.kb_root.clone(),
                 deterministic_only: true,
@@ -291,6 +402,7 @@ fn run(cli: Cli) -> Result<i32, String> {
                 warnings,
                 passed,
                 diagnostics: qa_diags,
+                error_kinds,
             };
             print_report(&sub, format);
             Ok(exit_code(&sub))
@@ -298,6 +410,12 @@ fn run(cli: Cli) -> Result<i32, String> {
     }
 }
 
+/// Exit status of a finished report.
+///
+/// This is deliberately independent of [`ValidationReport::outcome`]: a
+/// report that cannot be verified still exits 1 (it is not a clean pass),
+/// and only fatal errors use the exit-2 error envelope. The 0/1/2
+/// assignments are unchanged.
 fn exit_code(report: &ValidationReport) -> i32 {
     if report.passed {
         0
@@ -337,13 +455,30 @@ fn print_report(report: &ValidationReport, format: Format) {
             }
             println!(
                 "{}: {} errors, {} warnings (deterministic validation only; semantic approval NOT implied)",
-                if report.passed { "pass" } else { "FAIL" },
+                if report.outcome() == "passed" {
+                    "pass"
+                } else {
+                    "FAIL"
+                },
                 report.errors,
                 report.warnings
             );
         }
         Format::Json => {
-            println!("{}", serde_json::to_string_pretty(report).unwrap());
+            // Additive: `outcome` is the stable machine-readable verdict
+            // (`passed` | `knowledge_violation` | `error`); every existing key
+            // is unchanged. `error` means "cannot verify" (a load error was
+            // folded in) and does not change the exit code. Fatal errors never
+            // reach a report: they are emitted as the CLI error envelope
+            // instead.
+            let mut value = serde_json::to_value(report).unwrap();
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert(
+                    "outcome".to_string(),
+                    serde_json::Value::String(report.outcome().to_string()),
+                );
+            }
+            println!("{}", serde_json::to_string_pretty(&value).unwrap());
         }
         Format::Sarif => {
             println!("{}", report_to_sarif(report));
@@ -359,7 +494,11 @@ fn print_report(report: &ValidationReport, format: Format) {
             println!("- errors: {}, warnings: {}", report.errors, report.warnings);
             println!(
                 "- verdict: {}\n",
-                if report.passed { "PASS" } else { "FAIL" }
+                if report.outcome() == "passed" {
+                    "PASS"
+                } else {
+                    "FAIL"
+                }
             );
             for d in &report.diagnostics {
                 println!(
@@ -485,27 +624,52 @@ fn join_or(items: &[String], fallback: &str) -> String {
     }
 }
 
-fn init(path: &Path) -> Result<i32, String> {
+fn init(path: &Path) -> Result<i32, CliError> {
     let kb_dir = path.join("knowledge");
     let qa_dir = path.join("qa");
     let ans_dir = path.join("answers");
     for d in [&kb_dir, &qa_dir, &ans_dir] {
-        std::fs::create_dir_all(d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
+        std::fs::create_dir_all(d).map_err(|e| {
+            CliError::new(
+                ErrorClass::IoError,
+                format!("cannot create {}: {e}", d.display()),
+                Some(d.display().to_string()),
+                2,
+            )
+        })?;
     }
     let contract = path.join(kb_core::contract::CONTRACT_FILE_NAME);
     if !contract.exists() {
-        std::fs::write(&contract, SAMPLE_CONTRACT)
-            .map_err(|e| format!("cannot write {}: {e}", contract.display()))?;
+        std::fs::write(&contract, SAMPLE_CONTRACT).map_err(|e| {
+            CliError::new(
+                ErrorClass::IoError,
+                format!("cannot write {}: {e}", contract.display()),
+                Some(contract.display().to_string()),
+                2,
+            )
+        })?;
     }
     let sample = kb_dir.join("SPEC-EXAMPLE-001.md");
     if !sample.exists() {
-        std::fs::write(&sample, SAMPLE_ENTRY)
-            .map_err(|e| format!("cannot write {}: {e}", sample.display()))?;
+        std::fs::write(&sample, SAMPLE_ENTRY).map_err(|e| {
+            CliError::new(
+                ErrorClass::IoError,
+                format!("cannot write {}: {e}", sample.display()),
+                Some(sample.display().to_string()),
+                2,
+            )
+        })?;
     }
     let qa = qa_dir.join("QA-EXAMPLE-001.yaml");
     if !qa.exists() {
-        std::fs::write(&qa, SAMPLE_QA)
-            .map_err(|e| format!("cannot write {}: {e}", qa.display()))?;
+        std::fs::write(&qa, SAMPLE_QA).map_err(|e| {
+            CliError::new(
+                ErrorClass::IoError,
+                format!("cannot write {}: {e}", qa.display()),
+                Some(qa.display().to_string()),
+                2,
+            )
+        })?;
     }
     println!("initialized knowledge base at {}", path.display());
     Ok(0)
