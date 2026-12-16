@@ -118,6 +118,26 @@ impl ErrorClass {
             Self::KnowledgeViolation
         }
     }
+
+    /// Outcome for a validation report (`validate` / `verify-answers`).
+    ///
+    /// A report that folded in any load error is unverifiable: some content
+    /// was never readable or parsable, so neither a clean pass nor a KB rule
+    /// violation can be trusted. `error` is the existing "cannot verify"
+    /// outcome and wins over `passed` and over KB diagnostics; the report
+    /// still carries every diagnostic and every `error_kinds` entry.
+    ///
+    /// This is a verdict, not an exit code: reports keep exiting 0 (clean)
+    /// or 1 (violation or unverifiable), while error envelopes exit 2. So
+    /// `outcome == "error"` can legitimately come with exit code 1.
+    pub fn report_outcome(passed: bool, error_kinds: &[Self]) -> &'static str {
+        if !error_kinds.is_empty() {
+            // `IoError` is a representative unverifiable class; only its
+            // outcome ("error") is used here, never its name.
+            return Self::IoError.outcome();
+        }
+        Self::from_validation(passed).outcome()
+    }
 }
 
 #[cfg(test)]
@@ -204,6 +224,26 @@ mod tests {
             ErrorClass::from_validation(false),
             ErrorClass::KnowledgeViolation
         );
+    }
+
+    #[test]
+    fn report_outcome_marks_load_errors_as_unverifiable() {
+        // No load errors: the plain pass / violation verdict.
+        assert_eq!(ErrorClass::report_outcome(true, &[]), "passed");
+        assert_eq!(
+            ErrorClass::report_outcome(false, &[]),
+            "knowledge_violation"
+        );
+        // Any folded load error wins, even a "passed" report or one that
+        // also carries rule violations, and whatever the error class is.
+        for kinds in [
+            vec![ErrorClass::IoError],
+            vec![ErrorClass::KnowledgeViolation],
+            vec![ErrorClass::IoError, ErrorClass::KnowledgeViolation],
+        ] {
+            assert_eq!(ErrorClass::report_outcome(true, &kinds), "error");
+            assert_eq!(ErrorClass::report_outcome(false, &kinds), "error");
+        }
     }
 
     #[test]

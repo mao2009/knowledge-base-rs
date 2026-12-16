@@ -6,6 +6,8 @@
 `diagnostics` は知識違反（KB001–KB014）を表す。読み込みの I/O/ポリシー失敗は
 KB001/KB009/KB013 として現れることがあるが、その由来は
 `validate --format json` の `error_kinds`（例: `io_error`）に記録される。
+その場合 `outcome` は `error`（不能検証）となり、`passed` や KB 診断より優先される
+（診断と `error_kinds` は保持され、終了コードは 1 のままで 0/1/2 の割当は変わらない）。
 契約不正・I/O 例外・実行例外は診断ではなくエラー envelope（`kind`）で返る。
 語彙・出力形状・終了コードの契約は README の「機械可読なエラー契約」を参照。
 

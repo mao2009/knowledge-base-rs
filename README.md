@@ -90,6 +90,9 @@ KB001–KB014。詳細は [`docs/rules.md`](docs/rules.md)。
    `error_kinds` は診断に畳み込まれた読み込みエラーの分類
    （名前順・重複なし・空なら省略）。`io_error` は I/O/ポリシー由来を表し、
    KB001/KB009/KB013 は知識整合性の症状であって知識の主張ではない。
+   `outcome` が `error` のときは「不能検証（cannot verify）」を意味する:
+   `error_kinds` が空でない限り、`passed` が真でも KB 診断付きでも
+   `error` が優先される（診断と `error_kinds` はすべて保持される）。
 2. エラー envelope（契約不正・I/O 例外・実行例外）:
    `{"outcome":"error","error":{"kind","message","path","exit_code"}}`。
 3. `validate-contract`: `{"contract","valid","error","error_kind","exit_code"}`
@@ -116,8 +119,14 @@ KB001–KB014。詳細は [`docs/rules.md`](docs/rules.md)。
 | 知識違反（KB001–KB014。warning は `--strict` 時のみ失敗） | 1 |
 | `validate`: 契約不正（読込/構文/意味）・I/O 例外・実行例外 | 2 |
 | `validate-contract`: 契約不正 | 1（`validate` の 2 と揃える案は **Owner 判断待ち**） |
-| 読めない content dir（KB001 診断） | 1（`error_kinds` に `io_error` を記録。exit code の整合も **Owner 判断待ち**） |
+| 読めない content dir（KB001 診断） | 1（`outcome` は `error`＝不能検証、`error_kinds` に `io_error`） |
 | `explain` / `impact` 等の未知 ID | 2 |
+
+`outcome` と終了コードは別の意味を持つ。`outcome` は「検証できたか」の判定、
+終了コードはコマンド結果（0=成功、1=違反または不能検証、2=致命的エラー）である。
+したがって `outcome=error` かつ終了コード 1 は正常な組み合わせである
+（致命的契約エラーの envelope は `outcome=error` かつ終了コード 2）。
+本変更で 0/1/2 の割当は変えない。
 
 現時点で `validate-contract` の 1 と `validate` の 2 は不一致であり、
 「2=実行異常」に統一するかは未決定（本変更では変更しない）。

@@ -98,6 +98,20 @@ pub struct ValidationReport {
     pub error_kinds: Vec<ErrorClass>,
 }
 
+impl ValidationReport {
+    /// Machine-readable verdict: `passed` | `knowledge_violation` | `error`.
+    ///
+    /// `error` means "cannot verify": at least one load error was folded in
+    /// (`error_kinds` non-empty), so a pass or a rule violation cannot be
+    /// trusted. It wins over `passed` and over KB diagnostics, which all stay
+    /// in the report. Exit codes are unchanged and independent: 0 for a clean
+    /// report, 1 for a violation or an unverifiable report, 2 for a fatal
+    /// error envelope.
+    pub fn outcome(&self) -> &'static str {
+        ErrorClass::report_outcome(self.passed, &self.error_kinds)
+    }
+}
+
 pub fn validate(kb: &KnowledgeBase, contract: &KnowledgeContract) -> ValidationReport {
     // Record load-error origins before they are flattened into diagnostics:
     // a KB001/KB009/KB013 diagnostic must not hide an I/O failure.

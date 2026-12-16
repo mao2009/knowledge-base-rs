@@ -344,12 +344,11 @@ fn unreadable_entry_file_is_an_io_error() {
 
 #[test]
 #[cfg(unix)]
-fn unreadable_knowledge_dir_records_io_origin_in_error_kinds() {
-    // OWNER DECISION PENDING: an unreadable content dir is still a KB001
-    // diagnostic with exit 1, because `loader_hardening` pins the KB001
-    // behaviour. The I/O origin is now machine-readable in `error_kinds`;
-    // reclassifying the outcome/exit code as io_error/2 is left to an Owner
-    // ruling instead of being changed silently.
+fn unreadable_knowledge_dir_is_an_unverifiable_outcome_with_exit_1() {
+    // Owner-approved correction: an unreadable content dir still exits 1
+    // (exit-code change NOT approved), but `outcome` reports "cannot
+    // verify" (`error`) instead of pretending it is a plain knowledge
+    // violation. The KB001 diagnostic and the io_error origin are kept.
     use std::os::unix::fs::PermissionsExt;
     let dir = fresh_dir("io-dir");
     if !permission_denial_observable(&dir) {
@@ -362,7 +361,8 @@ fn unreadable_knowledge_dir_records_io_origin_in_error_kinds() {
     let (code, v) = run_json(&dir, &["validate", "--format", "json"]);
     std::fs::set_permissions(&knowledge, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(code, 1, "{v}");
-    assert_eq!(v["outcome"], "knowledge_violation", "{v}");
+    assert_eq!(v["outcome"], "error", "{v}");
+    assert_eq!(v["passed"], false, "{v}");
     assert!(
         v["diagnostics"]
             .as_array()
@@ -371,14 +371,101 @@ fn unreadable_knowledge_dir_records_io_origin_in_error_kinds() {
             .any(|d| d["rule"] == "KB001"),
         "{v}"
     );
+    assert_eq!(v["error_kinds"], serde_json::json!(["io_error"]), "{v}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+#[cfg(unix)]
+fn mixed_rule_violation_and_io_error_reports_unverifiable_and_keeps_all_diagnostics() {
+    // A KB002 violation plus a refused symlink: unverifiable wins for the
+    // outcome, but every diagnostic and every error_kind is preserved.
+    let dir = fresh_dir("mixed");
+    std::fs::create_dir_all(dir.join("knowledge")).unwrap();
+    std::fs::write(
+        dir.join("knowledge-contract.toml"),
+        "schema_version = 1\n[kinds.spec]\nrequired_fields = [\"summary\"]\nrequire_evidence = true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("knowledge/S.md"),
+        "---\nid: SPEC-1\nkind: spec\ntitle: S\nstatus: draft\nsummary: s\n---\nB\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(dir.join("knowledge/S.md"), dir.join("knowledge/LINK.md")).unwrap();
+    let (code, v) = run_json(&dir, &["validate", "--format", "json"]);
+    assert_eq!(code, 1, "{v}");
+    assert_eq!(v["outcome"], "error", "{v}");
+    assert_eq!(v["passed"], false, "{v}");
+    let rules: Vec<&str> = v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["rule"].as_str().unwrap())
+        .collect();
+    assert!(rules.contains(&"KB002"), "rule violation kept: {v}");
+    assert!(rules.contains(&"KB001"), "I/O-origin diagnostic kept: {v}");
+    assert_eq!(v["error_kinds"], serde_json::json!(["io_error"]), "{v}");
+    // JSON compatibility: every pre-existing key is still present.
+    for key in [
+        "kb_root",
+        "deterministic_only",
+        "entry_count",
+        "qa_count",
+        "answer_count",
+        "diagnostics",
+        "errors",
+        "warnings",
+        "passed",
+        "outcome",
+        "error_kinds",
+    ] {
+        assert!(v.get(key).is_some(), "missing key {key}: {v}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn verify_answers_clean_kb_reports_passed_outcome() {
+    let dir = fresh_dir("va-clean");
+    setup_valid(&dir);
+    let (code, v) = run_json(&dir, &["verify-answers", "--format", "json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["outcome"], "passed", "{v}");
+    assert!(v.get("error_kinds").is_none(), "{v}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+#[cfg(unix)]
+fn verify_answers_unreadable_answers_dir_is_unverifiable() {
+    // Same correction on the verify-answers report path: an I/O failure is
+    // "cannot verify" (`error`), not a plain knowledge violation, and the
+    // exit code stays 1.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fresh_dir("va-io");
+    if !permission_denial_observable(&dir) {
+        std::fs::remove_dir_all(&dir).ok();
+        return;
+    }
+    setup_valid(&dir);
+    let answers = dir.join("answers");
+    std::fs::create_dir_all(&answers).unwrap();
+    std::fs::set_permissions(&answers, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (code, v) = run_json(&dir, &["verify-answers", "--format", "json"]);
+    std::fs::set_permissions(&answers, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(code, 1, "{v}");
+    assert_eq!(v["outcome"], "error", "{v}");
+    assert_eq!(v["passed"], false, "{v}");
     assert!(
-        v["error_kinds"]
+        v["diagnostics"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|k| k == "io_error"),
-        "I/O origin must stay machine-readable: {v}"
+            .any(|d| d["rule"] == "KB013"),
+        "{v}"
     );
+    assert_eq!(v["error_kinds"], serde_json::json!(["io_error"]), "{v}");
     std::fs::remove_dir_all(&dir).ok();
 }
 

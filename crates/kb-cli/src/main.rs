@@ -405,6 +405,12 @@ fn run(cli: Cli) -> Result<i32, CliError> {
     }
 }
 
+/// Exit status of a finished report.
+///
+/// This is deliberately independent of [`ValidationReport::outcome`]: a
+/// report that cannot be verified still exits 1 (it is not a clean pass),
+/// and only fatal errors use the exit-2 error envelope. The 0/1/2
+/// assignments are unchanged.
 fn exit_code(report: &ValidationReport) -> i32 {
     if report.passed {
         0
@@ -444,7 +450,11 @@ fn print_report(report: &ValidationReport, format: Format) {
             }
             println!(
                 "{}: {} errors, {} warnings (deterministic validation only; semantic approval NOT implied)",
-                if report.passed { "pass" } else { "FAIL" },
+                if report.outcome() == "passed" {
+                    "pass"
+                } else {
+                    "FAIL"
+                },
                 report.errors,
                 report.warnings
             );
@@ -452,17 +462,15 @@ fn print_report(report: &ValidationReport, format: Format) {
         Format::Json => {
             // Additive: `outcome` is the stable machine-readable verdict
             // (`passed` | `knowledge_violation` | `error`); every existing key
-            // is unchanged. Fatal errors never reach a report: they are
-            // emitted as the CLI error envelope instead.
+            // is unchanged. `error` means "cannot verify" (a load error was
+            // folded in) and does not change the exit code. Fatal errors never
+            // reach a report: they are emitted as the CLI error envelope
+            // instead.
             let mut value = serde_json::to_value(report).unwrap();
             if let Some(obj) = value.as_object_mut() {
                 obj.insert(
                     "outcome".to_string(),
-                    serde_json::Value::String(
-                        ErrorClass::from_validation(report.passed)
-                            .outcome()
-                            .to_string(),
-                    ),
+                    serde_json::Value::String(report.outcome().to_string()),
                 );
             }
             println!("{}", serde_json::to_string_pretty(&value).unwrap());
@@ -481,7 +489,11 @@ fn print_report(report: &ValidationReport, format: Format) {
             println!("- errors: {}, warnings: {}", report.errors, report.warnings);
             println!(
                 "- verdict: {}\n",
-                if report.passed { "PASS" } else { "FAIL" }
+                if report.outcome() == "passed" {
+                    "PASS"
+                } else {
+                    "FAIL"
+                }
             );
             for d in &report.diagnostics {
                 println!(
