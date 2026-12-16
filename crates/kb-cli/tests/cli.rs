@@ -469,6 +469,81 @@ fn verify_answers_unreadable_answers_dir_is_unverifiable() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+#[cfg(unix)]
+fn verify_answers_unreadable_knowledge_dir_is_unverifiable() {
+    // R7-1: the I/O origin is only in entry_errors. verify-answers must not
+    // drop it and report a clean pass (there are no QA cases here) just
+    // because its diagnostics are filtered to KB009/KB013.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fresh_dir("va-io-knowledge");
+    if !permission_denial_observable(&dir) {
+        std::fs::remove_dir_all(&dir).ok();
+        return;
+    }
+    setup_valid(&dir);
+    let knowledge = dir.join("knowledge");
+    std::fs::set_permissions(&knowledge, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (code, v) = run_json(&dir, &["verify-answers", "--format", "json"]);
+    std::fs::set_permissions(&knowledge, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(code, 1, "{v}");
+    assert_eq!(v["outcome"], "error", "{v}");
+    assert_eq!(v["passed"], false, "{v}");
+    assert!(
+        v["error_kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k == "io_error"),
+        "I/O origin must not be dropped: {v}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+#[cfg(unix)]
+fn verify_answers_io_origin_wins_over_qa_violation() {
+    // R7-1 mixed case: a KB009 violation is kept, but the outcome is still
+    // "cannot verify" because the knowledge dir could not be read.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fresh_dir("va-io-mixed");
+    if !permission_denial_observable(&dir) {
+        std::fs::remove_dir_all(&dir).ok();
+        return;
+    }
+    setup_valid(&dir);
+    std::fs::create_dir_all(dir.join("qa")).unwrap();
+    std::fs::write(
+        dir.join("qa/QA-1.yaml"),
+        "id: QA-1\nquestion: q\nrequired_evidence: [GHOST]\n",
+    )
+    .unwrap();
+    let knowledge = dir.join("knowledge");
+    std::fs::set_permissions(&knowledge, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (code, v) = run_json(&dir, &["verify-answers", "--format", "json"]);
+    std::fs::set_permissions(&knowledge, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(code, 1, "{v}");
+    assert_eq!(v["outcome"], "error", "{v}");
+    assert_eq!(v["passed"], false, "{v}");
+    assert!(
+        v["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["rule"] == "KB009"),
+        "QA violation kept: {v}"
+    );
+    assert!(
+        v["error_kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k == "io_error"),
+        "{v}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[cfg(unix)]
 fn permission_denial_observable(dir: &std::path::Path) -> bool {
     // Permission-bit denial cannot be observed as root (or under similar

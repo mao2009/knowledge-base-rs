@@ -385,6 +385,13 @@ fn run(cli: Cli) -> Result<i32, CliError> {
             if (strict || contract.validation.deny_warnings) && warnings > 0 {
                 passed = false;
             }
+            // Carry every load error of the run, not only the QA/answer ones:
+            // an unreadable knowledge/ dir is invisible in the filtered
+            // diagnostics but still means the answers cannot be verified.
+            let error_kinds = report.error_kinds.clone();
+            // An unverifiable run is never a clean pass and never a plain
+            // knowledge violation; it keeps exit 1 (see `exit_code`).
+            passed = passed && error_kinds.is_empty();
             let sub = ValidationReport {
                 kb_root: report.kb_root.clone(),
                 deterministic_only: true,
@@ -395,9 +402,7 @@ fn run(cli: Cli) -> Result<i32, CliError> {
                 warnings,
                 passed,
                 diagnostics: qa_diags,
-                error_kinds: ErrorClass::load_error_kinds(
-                    kb.qa_errors.iter().chain(&kb.answer_errors),
-                ),
+                error_kinds,
             };
             print_report(&sub, format);
             Ok(exit_code(&sub))

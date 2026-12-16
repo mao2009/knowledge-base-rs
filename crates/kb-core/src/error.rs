@@ -12,7 +12,8 @@ use crate::loader::LoadError;
 
 /// Documented `outcome` vocabulary (`passed` | `knowledge_violation` | `error`).
 ///
-/// Reports emit `passed`/`knowledge_violation`; error envelopes emit `error`.
+/// Reports emit `passed`, `knowledge_violation`, or `error` (unverifiable);
+/// error envelopes emit `error`.
 pub const OUTCOMES: &[&str] = &["passed", "knowledge_violation", "error"];
 
 /// What kind of outcome a command produced.
