@@ -80,6 +80,50 @@ KB001–KB014。詳細は [`docs/rules.md`](docs/rules.md)。
 意味的判定が必要な規則は確定的コアのみ実装する（ADR-0004）。
 限界は [`docs/limitations.md`](docs/limitations.md) に明記。
 
+## 機械可読なエラー契約（error kind / outcome / exit code）
+
+`--format json` の出力は次の 3 形状のいずれか。`message` は人間専用で、
+消費側は `kind` / `error_kind` / `outcome` のみに依存する。
+
+1. 検証レポート（`validate` / `verify-answers`）: 既存キー＋
+   `outcome`（`passed` | `knowledge_violation` | `error`）。
+   `error_kinds` は診断に畳み込まれた読み込みエラーの分類
+   （名前順・重複なし・空なら省略）。`io_error` は I/O/ポリシー由来を表し、
+   KB001/KB009/KB013 は知識整合性の症状であって知識の主張ではない。
+2. エラー envelope（契約不正・I/O 例外・実行例外）:
+   `{"outcome":"error","error":{"kind","message","path","exit_code"}}`。
+3. `validate-contract`: `{"contract","valid","error","error_kind","exit_code"}`
+   （不正時。`error` は人間専用）。
+
+`ErrorClass`（snake_case、安定名）:
+
+| 値 | 意味 |
+|---|---|
+| `success` | 成功 |
+| `knowledge_violation` | KB001–KB014 の知識違反 |
+| `contract_read_error` | 契約を読めない（不在・権限なし） |
+| `contract_syntax_error` | 契約が TOML として不正 |
+| `contract_semantic_error` | 契約内容が不正（schema_version 不一致、kinds 空、予約フィールド等） |
+| `io_error` | OS/ファイルシステム由来（読めないファイル・ディレクトリ、symlink/サイズ上限の拒否、walk 失敗） |
+| `execution_error` | 実行不能（未知 ID、無効遷移、ストア競合等） |
+| `usage_error` | コマンド自体の不正 |
+
+終了コード:
+
+| 状況 | 終了コード |
+|---|---|
+| 成功 | 0 |
+| 知識違反（KB001–KB014。warning は `--strict` 時のみ失敗） | 1 |
+| `validate`: 契約不正（読込/構文/意味）・I/O 例外・実行例外 | 2 |
+| `validate-contract`: 契約不正 | 1（`validate` の 2 と揃える案は **Owner 判断待ち**） |
+| 読めない content dir（KB001 診断） | 1（`error_kinds` に `io_error` を記録。exit code の整合も **Owner 判断待ち**） |
+| `explain` / `impact` 等の未知 ID | 2 |
+
+現時点で `validate-contract` の 1 と `validate` の 2 は不一致であり、
+「2=実行異常」に統一するかは未決定（本変更では変更しない）。
+`kb`（汎用ナレッジストア）CLI のエラー JSON は別 follow-up
+（issue #8 は `knowledge-base` CLI を対象）。
+
 ## 自己検証（self-check）
 
 本リポジトリ直下の `knowledge/` `qa/` `answers/` は本ツール自身の知識ベースであり、
@@ -102,6 +146,8 @@ KB=/tmp/my-kb; ./target/debug/kb --root $KB init
 - `verified` 昇格は `method`＋実在 `evidence` が必須（自己申告のみ不可）。
 - MCPサーバー: `kb-mcp --root $KB [--read-only]`（stdio JSON-RPC、9ツール、書込分離）。
 - 合成パイロット: `examples/bios-demo/demo.sh`（合成データのみ、`rom/` 禁止）。
+- 注: 汎用 `kb` CLI のエラー JSON（kind 付き envelope）は別 follow-up。
+  issue #8 の機械可読エラー契約は `knowledge-base` CLI を対象とする。
 
 ## 開発
 

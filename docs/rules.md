@@ -3,6 +3,12 @@
 すべての診断は機械可読（JSON / SARIF / Markdown）で出力される。
 `severity` は `error`（終了コード 1）または `warning`（`--strict` でのみ失敗）。
 
+`diagnostics` は知識違反（KB001–KB014）を表す。読み込みの I/O/ポリシー失敗は
+KB001/KB009/KB013 として現れることがあるが、その由来は
+`validate --format json` の `error_kinds`（例: `io_error`）に記録される。
+契約不正・I/O 例外・実行例外は診断ではなくエラー envelope（`kind`）で返る。
+語彙・出力形状・終了コードの契約は README の「機械可読なエラー契約」を参照。
+
 | ID | severity | 内容 | 検出（確定的コア） |
 |----|----------|------|-------------------|
 | KB001 | error | 必須知識の欠落・未知の語彙 | id/kind/title/status 欠落、未宣言 kind、未知 status、未知 relation |

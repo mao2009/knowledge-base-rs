@@ -10,6 +10,7 @@
 use crate::answers::Answer;
 use crate::contract::{KnowledgeContract, ALLOWED_RELATIONS, ALLOWED_STATUSES};
 use crate::entry::{EntryStatus, KnowledgeEntry, Relation};
+use crate::error::ErrorClass;
 use crate::graph::{find_cycles, outgoing_targets};
 use crate::loader::KnowledgeBase;
 use crate::qa::QaCase;
@@ -85,9 +86,27 @@ pub struct ValidationReport {
     pub errors: usize,
     pub warnings: usize,
     pub passed: bool,
+    /// Distinct classes of the load errors folded into `diagnostics`, sorted
+    /// by name and de-duplicated. Omitted from JSON when empty.
+    ///
+    /// `io_error` marks I/O or policy origin (unreadable content dir,
+    /// refused symlink/oversize/non-regular file, failed walk): the
+    /// KB001/KB009/KB013 diagnostic is the knowledge-integrity symptom, not
+    /// a knowledge claim. Parse-origin load errors classify as
+    /// `knowledge_violation`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub error_kinds: Vec<ErrorClass>,
 }
 
 pub fn validate(kb: &KnowledgeBase, contract: &KnowledgeContract) -> ValidationReport {
+    // Record load-error origins before they are flattened into diagnostics:
+    // a KB001/KB009/KB013 diagnostic must not hide an I/O failure.
+    let error_kinds = ErrorClass::load_error_kinds(
+        kb.entry_errors
+            .iter()
+            .chain(&kb.qa_errors)
+            .chain(&kb.answer_errors),
+    );
     let mut diagnostics = Vec::new();
 
     // Surface load failures first (fail closed).
@@ -147,6 +166,7 @@ pub fn validate(kb: &KnowledgeBase, contract: &KnowledgeContract) -> ValidationR
         errors,
         warnings,
         passed,
+        error_kinds,
     }
 }
 

@@ -158,6 +158,8 @@ fn validate_clean_kb_reports_passed_outcome() {
     assert_eq!(v["deterministic_only"], true);
     assert!(v["kb_root"].is_string());
     assert!(v["diagnostics"].is_array());
+    // Empty error_kinds is omitted from JSON (documented contract).
+    assert!(v.get("error_kinds").is_none(), "{v}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -206,11 +208,18 @@ fn validate_contract_failures_are_classified_in_json() {
             Some("schema_version = 99\n"),
             "contract_semantic_error",
         ),
+        // Parsed fine, but semantically invalid: no [kinds.*] declared.
+        (
+            "semantic-empty-kinds",
+            Some("schema_version = 1\n"),
+            "contract_semantic_error",
+        ),
     ];
     for (tag, content, want_kind) in cases {
         let dir = contract_case(tag, content);
         let (code, v) = run_json(&dir, &["validate", "--format", "json"]);
         assert_eq!(code, 2, "{tag}: {v}");
+        assert_eq!(v["outcome"], "error", "{tag}: {v}");
         assert_eq!(v["error"]["kind"], want_kind, "{tag}: {v}");
         assert_eq!(v["error"]["exit_code"], 2, "{tag}: {v}");
         std::fs::remove_dir_all(&dir).ok();
@@ -243,6 +252,12 @@ fn validate_contract_json_keeps_legacy_keys_and_adds_error_kind() {
         (
             "vc-semantic",
             Some("schema_version = 99\n"),
+            "contract_semantic_error",
+        ),
+        // Parsed fine, but semantically invalid: no [kinds.*] declared.
+        (
+            "vc-semantic-empty-kinds",
+            Some("schema_version = 1\n"),
             "contract_semantic_error",
         ),
     ];
@@ -294,10 +309,11 @@ fn unknown_id_is_an_execution_error_envelope() {
         assert_eq!(code, 2, "{args:?}: {v}");
         assert_eq!(v["error"]["kind"], "execution_error", "{args:?}: {v}");
         assert_eq!(v["error"]["exit_code"], 2, "{args:?}: {v}");
-        assert!(v["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("unknown knowledge id"));
+        assert_eq!(v["outcome"], "error", "{args:?}: {v}");
+        assert!(
+            !v["error"]["message"].as_str().unwrap().is_empty(),
+            "{args:?}: {v}"
+        );
         assert_eq!(v["error"]["path"], serde_json::Value::Null);
     }
     std::fs::remove_dir_all(&dir).ok();
@@ -328,10 +344,11 @@ fn unreadable_entry_file_is_an_io_error() {
 
 #[test]
 #[cfg(unix)]
-fn unreadable_knowledge_dir_keeps_kb001_diagnostics() {
-    // DECIDED (see issue #8 report): an unreadable content dir is still a
-    // KB001 diagnostic with exit 1. `loader_hardening` pins the KB001
-    // behaviour, so reclassifying it as io_error/exit 2 is left to an Owner
+fn unreadable_knowledge_dir_records_io_origin_in_error_kinds() {
+    // OWNER DECISION PENDING: an unreadable content dir is still a KB001
+    // diagnostic with exit 1, because `loader_hardening` pins the KB001
+    // behaviour. The I/O origin is now machine-readable in `error_kinds`;
+    // reclassifying the outcome/exit code as io_error/2 is left to an Owner
     // ruling instead of being changed silently.
     use std::os::unix::fs::PermissionsExt;
     let dir = fresh_dir("io-dir");
@@ -353,6 +370,14 @@ fn unreadable_knowledge_dir_keeps_kb001_diagnostics() {
             .iter()
             .any(|d| d["rule"] == "KB001"),
         "{v}"
+    );
+    assert!(
+        v["error_kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k == "io_error"),
+        "I/O origin must stay machine-readable: {v}"
     );
     std::fs::remove_dir_all(&dir).ok();
 }

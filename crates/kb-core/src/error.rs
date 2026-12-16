@@ -10,6 +10,11 @@ use serde::Serialize;
 use crate::contract::ContractError;
 use crate::loader::LoadError;
 
+/// Documented `outcome` vocabulary (`passed` | `knowledge_violation` | `error`).
+///
+/// Reports emit `passed`/`knowledge_violation`; error envelopes emit `error`.
+pub const OUTCOMES: &[&str] = &["passed", "knowledge_violation", "error"];
+
 /// What kind of outcome a command produced.
 ///
 /// The names are part of the CLI JSON contract (`error.kind`, `error_kind`,
@@ -52,12 +57,20 @@ impl ErrorClass {
         }
     }
 
-    /// `validate` outcome vocabulary: `passed` | `knowledge_violation` | `error`.
+    /// `outcome` vocabulary emitted by reports and error envelopes:
+    /// `passed` | `knowledge_violation` | `error`.
+    ///
+    /// Exhaustive on purpose: a new variant must be assigned an outcome.
     pub const fn outcome(self) -> &'static str {
         match self {
             Self::Success => "passed",
             Self::KnowledgeViolation => "knowledge_violation",
-            _ => "error",
+            Self::ContractReadError
+            | Self::ContractSyntaxError
+            | Self::ContractSemanticError
+            | Self::IoError
+            | Self::ExecutionError
+            | Self::UsageError => "error",
         }
     }
 
@@ -87,6 +100,14 @@ impl ErrorClass {
             }
             LoadError::Entry { .. } | LoadError::Yaml { .. } => Self::KnowledgeViolation,
         }
+    }
+
+    /// Sorted, de-duplicated classes for load errors folded into a report.
+    pub fn load_error_kinds<'a>(errors: impl IntoIterator<Item = &'a LoadError>) -> Vec<Self> {
+        let mut kinds: Vec<Self> = errors.into_iter().map(Self::from_load_error).collect();
+        kinds.sort_by_key(|kind| kind.as_str());
+        kinds.dedup();
+        kinds
     }
 
     /// A validation report either passed or recorded knowledge violations.
@@ -183,6 +204,40 @@ mod tests {
             ErrorClass::from_validation(false),
             ErrorClass::KnowledgeViolation
         );
+    }
+
+    #[test]
+    fn documented_outcome_vocabulary_matches_emitted_values() {
+        // The vocabulary documented in README must be exactly what the
+        // classification can emit -- no undocumented value, no dead entry.
+        let classes = [
+            ErrorClass::Success,
+            ErrorClass::KnowledgeViolation,
+            ErrorClass::ContractReadError,
+            ErrorClass::ContractSyntaxError,
+            ErrorClass::ContractSemanticError,
+            ErrorClass::IoError,
+            ErrorClass::ExecutionError,
+            ErrorClass::UsageError,
+        ];
+        let emitted: std::collections::BTreeSet<&str> =
+            classes.iter().map(|class| class.outcome()).collect();
+        let documented: std::collections::BTreeSet<&str> =
+            crate::error::OUTCOMES.iter().copied().collect();
+        assert_eq!(emitted, documented);
+    }
+
+    #[test]
+    fn load_error_kinds_are_sorted_and_deduplicated() {
+        let io = LoadError::Io {
+            path: "knowledge".to_string(),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        };
+        let walk = LoadError::Walk {
+            path: "qa".to_string(),
+        };
+        let kinds = ErrorClass::load_error_kinds([&walk, &io, &io]);
+        assert_eq!(kinds, vec![ErrorClass::IoError]);
     }
 
     #[test]

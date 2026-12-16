@@ -138,8 +138,12 @@ impl CliError {
     }
 
     /// One deterministic JSON envelope, emitted on stdout for `--format json`.
+    ///
+    /// `outcome` uses the same vocabulary as a validation report; envelopes
+    /// are always error outcomes, so consumers can switch on it uniformly.
     fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
+            "outcome": self.kind.outcome(),
             "error": {
                 "kind": self.kind.as_str(),
                 "message": self.message,
@@ -391,6 +395,9 @@ fn run(cli: Cli) -> Result<i32, CliError> {
                 warnings,
                 passed,
                 diagnostics: qa_diags,
+                error_kinds: ErrorClass::load_error_kinds(
+                    kb.qa_errors.iter().chain(&kb.answer_errors),
+                ),
             };
             print_report(&sub, format);
             Ok(exit_code(&sub))
