@@ -94,7 +94,7 @@ pub fn validate(kb: &KnowledgeBase, contract: &KnowledgeContract) -> ValidationR
     for e in &kb.entry_errors {
         diagnostics.push(Diagnostic::error(
             "KB001",
-            &load_error_path(e),
+            e.path(),
             "",
             format!("knowledge entry cannot be parsed and is excluded from the graph: {e}"),
             "Fix the front-matter so the entry participates in validation, or delete the file.",
@@ -103,7 +103,7 @@ pub fn validate(kb: &KnowledgeBase, contract: &KnowledgeContract) -> ValidationR
     for e in &kb.qa_errors {
         diagnostics.push(Diagnostic::error(
             "KB009",
-            &load_error_path(e),
+            e.path(),
             "",
             format!("QA case cannot be parsed: {e}"),
             "Fix the qa/*.yaml file so the regression contract is enforceable.",
@@ -112,7 +112,7 @@ pub fn validate(kb: &KnowledgeBase, contract: &KnowledgeContract) -> ValidationR
     for e in &kb.answer_errors {
         diagnostics.push(Diagnostic::error(
             "KB013",
-            &load_error_path(e),
+            e.path(),
             "",
             format!("recorded answer cannot be parsed: {e}"),
             "Fix the answers/*.yaml file so answer claims are checkable.",
@@ -147,16 +147,6 @@ pub fn validate(kb: &KnowledgeBase, contract: &KnowledgeContract) -> ValidationR
         errors,
         warnings,
         passed,
-    }
-}
-
-fn load_error_path(e: &crate::loader::LoadError) -> String {
-    match e {
-        crate::loader::LoadError::Io { path, .. } => path.clone(),
-        crate::loader::LoadError::Walk { path } => path.clone(),
-        crate::loader::LoadError::Entry { path, .. } => path.clone(),
-        crate::loader::LoadError::Yaml { path, .. } => path.clone(),
-        crate::loader::LoadError::Rejected { path, .. } => path.clone(),
     }
 }
 

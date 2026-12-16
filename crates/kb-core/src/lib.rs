@@ -12,6 +12,7 @@ pub mod answers;
 pub mod contract;
 pub mod coverage;
 pub mod entry;
+pub mod error;
 pub mod explain;
 pub mod graph;
 pub mod loader;
@@ -20,4 +21,5 @@ pub mod validate;
 
 pub use contract::KnowledgeContract;
 pub use entry::{EntryStatus, KnowledgeEntry, Relation};
+pub use error::ErrorClass;
 pub use validate::{Diagnostic, Severity, ValidationReport};

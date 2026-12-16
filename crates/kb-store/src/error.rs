@@ -107,3 +107,137 @@ pub enum StoreError {
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kb_core::ErrorClass;
+
+    /// Stable classification of store failures.
+    ///
+    /// Exhaustive on purpose: a new `StoreError` variant fails compilation
+    /// here until it is classified. Borderline calls are documented inline.
+    fn error_class(error: &StoreError) -> ErrorClass {
+        match error {
+            // Persistence failures: the canonical data or its index could not
+            // be read/written reliably. `IndexSync` is included because the
+            // canonical record already persisted and only the derived index
+            // refresh failed (recoverable with `kb reindex`), not because the
+            // request was invalid. `Locked` is a live-writer contention on the
+            // lockfile, i.e. an environment/resource failure, not bad input.
+            StoreError::Io(_)
+            | StoreError::Json(_)
+            | StoreError::Yaml(_)
+            | StoreError::Corrupt { .. }
+            | StoreError::IndexCorrupt { .. }
+            | StoreError::IndexSync { .. }
+            | StoreError::Locked(_) => ErrorClass::IoError,
+            // Request/domain failures: the command was understood but cannot
+            // be executed against the current store state.
+            // - InvalidId/InvalidPath/TooLarge/SecretDetected are input
+            //   rejections; `usage_error` is reserved for malformed CLI
+            //   invocations (clap), so they stay execution errors.
+            // - UnknownSchema is a fail-closed data/request mismatch; it is
+            //   grouped here rather than with corruption because the store
+            //   refuses to interpret it at all.
+            StoreError::InvalidId(_)
+            | StoreError::MissingReason(_)
+            | StoreError::InvalidPath(_)
+            | StoreError::AlreadyExists(_)
+            | StoreError::NotFound(_)
+            | StoreError::GenerationConflict { .. }
+            | StoreError::InvalidTransition { .. }
+            | StoreError::ReadOnlyStatus(..)
+            | StoreError::MissingMethod
+            | StoreError::MissingEvidence
+            | StoreError::UnknownEvidence(_)
+            | StoreError::RevokedEvidence(_)
+            | StoreError::DisputedEvidence(_)
+            | StoreError::SelfClaim(_)
+            | StoreError::UnknownSchema(_)
+            | StoreError::TooLarge(_)
+            | StoreError::SecretDetected(_) => ErrorClass::ExecutionError,
+        }
+    }
+
+    fn yaml_error() -> serde_yaml::Error {
+        serde_yaml::from_str::<u32>("not a number").unwrap_err()
+    }
+
+    fn json_error() -> serde_json::Error {
+        serde_json::from_str::<u32>("not json").unwrap_err()
+    }
+
+    #[test]
+    fn store_errors_classify_to_stable_kinds() {
+        use ErrorClass::{ExecutionError, IoError};
+        let cases: Vec<(StoreError, ErrorClass)> = vec![
+            (
+                StoreError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                IoError,
+            ),
+            (StoreError::Json(json_error()), IoError),
+            (StoreError::Yaml(yaml_error()), IoError),
+            (
+                StoreError::Corrupt {
+                    path: "p".into(),
+                    reason: "r".into(),
+                },
+                IoError,
+            ),
+            (
+                StoreError::IndexCorrupt {
+                    path: "p".into(),
+                    reason: "r".into(),
+                },
+                IoError,
+            ),
+            (
+                StoreError::IndexSync {
+                    id: "ID".into(),
+                    generation: 1,
+                    reason: "r".into(),
+                },
+                IoError,
+            ),
+            (StoreError::Locked("held".into()), IoError),
+            (StoreError::InvalidId("id".into()), ExecutionError),
+            (StoreError::MissingReason("ID".into()), ExecutionError),
+            (StoreError::InvalidPath("p".into()), ExecutionError),
+            (StoreError::AlreadyExists("ID".into()), ExecutionError),
+            (StoreError::NotFound("ID".into()), ExecutionError),
+            (
+                StoreError::GenerationConflict {
+                    id: "ID".into(),
+                    expected: 1,
+                    actual: 2,
+                },
+                ExecutionError,
+            ),
+            (
+                StoreError::InvalidTransition {
+                    id: "ID".into(),
+                    from: "verified".into(),
+                    to: "unverified".into(),
+                },
+                ExecutionError,
+            ),
+            (
+                StoreError::ReadOnlyStatus("ID".into(), "verified".into()),
+                ExecutionError,
+            ),
+            (StoreError::MissingMethod, ExecutionError),
+            (StoreError::MissingEvidence, ExecutionError),
+            (StoreError::UnknownEvidence("EV".into()), ExecutionError),
+            (StoreError::RevokedEvidence("EV".into()), ExecutionError),
+            (StoreError::DisputedEvidence("EV".into()), ExecutionError),
+            (StoreError::SelfClaim("AI".into()), ExecutionError),
+            (StoreError::UnknownSchema(9), ExecutionError),
+            (StoreError::TooLarge("body".into()), ExecutionError),
+            (StoreError::SecretDetected("body".into()), ExecutionError),
+        ];
+        for (error, want) in cases {
+            assert_eq!(error_class(&error), want, "{error:?}");
+        }
+    }
+}
