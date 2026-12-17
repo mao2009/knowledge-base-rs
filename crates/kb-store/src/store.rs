@@ -793,6 +793,32 @@ impl Store {
                 }
             }
         }
+
+        // `superseded_by` must form a DAG: a replacement chain that loops
+        // back leaves "what replaces this" ambiguous, so no member of the
+        // cycle can ever be read as currently effective knowledge. Report
+        // each cycle once, starting from its smallest id (deterministic).
+        for start in ids.keys() {
+            let mut path = vec![start.clone()];
+            let mut cur = start.clone();
+            while let Some(next) = ids.get(&cur).and_then(|r| r.superseded_by.clone()) {
+                if let Some(pos) = path.iter().position(|p| *p == next) {
+                    let cycle = &path[pos..];
+                    if cycle.iter().min() == Some(start) {
+                        let mut shown = cycle.to_vec();
+                        shown.push(next);
+                        report.errors.push(format!(
+                            "superseded_by cycle: {} (replacement chain loops; break it by pointing one record at a live entry)",
+                            shown.join(" -> ")
+                        ));
+                    }
+                    break;
+                }
+                path.push(next.clone());
+                cur = next;
+            }
+        }
+
         match self.load_index() {
             Err(err) => report.errors.push(format!(
                 "index {}: {err}; re-run `kb reindex` to regenerate",
