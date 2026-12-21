@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use kb_store::{
-    Kind, ListFilter, NewRecord, SearchQuery, Status, Store, UpdateRequest, VerifyRequest,
+    ApprovalDecision, ApprovalQuery, ApprovalTarget, ApprovalTargetKind, ApproveRequest, Kind,
+    ListFilter, NewRecord, SearchQuery, Status, Store, UpdateRequest, VerifyRequest,
 };
 
 /// Output format for human (`text`) and machine (`json`) consumers.
@@ -69,6 +70,42 @@ impl CliStatus {
             Self::Disputed => Status::Disputed,
             Self::Superseded => Status::Superseded,
             Self::Invalidated => Status::Invalidated,
+        }
+    }
+}
+
+/// Approval outcome as accepted on the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+enum CliDecision {
+    Approved,
+    Rejected,
+    Deferred,
+}
+
+impl CliDecision {
+    fn as_store(self) -> ApprovalDecision {
+        match self {
+            Self::Approved => ApprovalDecision::Approved,
+            Self::Rejected => ApprovalDecision::Rejected,
+            Self::Deferred => ApprovalDecision::Deferred,
+        }
+    }
+}
+
+/// Approval target kind as accepted on the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+enum CliTargetKind {
+    Record,
+    Commit,
+}
+
+impl CliTargetKind {
+    fn as_store(self) -> ApprovalTargetKind {
+        match self {
+            Self::Record => ApprovalTargetKind::Record,
+            Self::Commit => ApprovalTargetKind::Commit,
         }
     }
 }
@@ -246,6 +283,9 @@ enum Cmd {
         /// Treat warnings (e.g. re-verify-needed records) as failures.
         #[arg(long)]
         strict: bool,
+        /// Clock for approval expiry (UTC RFC 3339); defaults to now.
+        #[arg(long)]
+        at: Option<String>,
     },
     /// Rebuild `.kb/index.json` from the canonical files.
     Reindex,
@@ -270,6 +310,72 @@ enum Cmd {
         /// demote `verified` to `unverified`.
         #[arg(long)]
         trust_verified: bool,
+    },
+    /// Record an explicit Owner ruling on a host record (never synthesized).
+    Approve {
+        /// Record whose front matter hosts the ruling.
+        host: String,
+        #[arg(long)]
+        id: String,
+        #[arg(long, value_enum)]
+        decision: CliDecision,
+        /// Record ids covered by the ruling.
+        #[arg(long, value_delimiter = ',')]
+        scope: Vec<String>,
+        #[arg(long, value_enum)]
+        target_kind: CliTargetKind,
+        /// Target record id or commit SHA.
+        #[arg(long)]
+        target_value: String,
+        /// Evidence ids pinned as preconditions.
+        #[arg(long, value_delimiter = ',')]
+        precondition: Vec<String>,
+        /// Unauthenticated owner label (a declaration, not proof).
+        #[arg(long)]
+        granted_by: String,
+        /// Grant time (UTC RFC 3339); defaults to now.
+        #[arg(long)]
+        granted_at: Option<String>,
+        #[arg(long)]
+        expires_at: Option<String>,
+        /// Follow-up target (required for a deferred ruling).
+        #[arg(long)]
+        transfer: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        residual_risk: Vec<String>,
+        /// Explicit resolver (approval id or Issue reference).
+        #[arg(long)]
+        resolved_by: Option<String>,
+        #[arg(long)]
+        superseded_by: Option<String>,
+        #[arg(long)]
+        if_generation: Option<u64>,
+        #[arg(long)]
+        allow_secrets: bool,
+    },
+    /// List approvals (effective only by default; deferred excluded).
+    Approvals {
+        /// Include non-pass states (expired/revoked/superseded/ineffective).
+        #[arg(long)]
+        include_inactive: bool,
+        /// Clock for expiry (UTC RFC 3339); defaults to now.
+        #[arg(long)]
+        at: Option<String>,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long, value_enum)]
+        decision: Option<CliDecision>,
+    },
+    /// Show a record's conclusion -> evidence -> target chain as JSON.
+    Chain { id: String },
+    /// Classify a record's resolution (technical, deferral, transfer, ...).
+    Resolution {
+        id: String,
+        /// Clock for deferral expiry (UTC RFC 3339); defaults to now.
+        #[arg(long)]
+        at: Option<String>,
     },
 }
 
@@ -594,9 +700,11 @@ fn run(cli: &Cli) -> Result<i32, String> {
             );
             Ok(0)
         }
-        Cmd::Validate { strict } => {
+        Cmd::Validate { strict, at } => {
             let store = open_store(&cli.root)?;
-            let report = store.validate().map_err(|err| err.to_string())?;
+            let report = store
+                .validate_at(at.as_deref())
+                .map_err(|err| err.to_string())?;
             // B-FOLLOW_UP: surface warnings (re-verify/depth/disputed) that
             // reads already enforce; warnings alone keep exit 0 unless
             // --strict (same contract as the knowledge-base CLI).
@@ -606,6 +714,8 @@ fn run(cli: &Cli) -> Result<i32, String> {
                 "ok": !failed,
                 "errors": report.errors,
                 "warnings": report.warnings,
+                "approval_issues": report.approval_issues,
+                "expired_approvals": report.expired_approvals,
             });
             if failed {
                 emit(
@@ -717,6 +827,114 @@ fn run(cli: &Cli) -> Result<i32, String> {
                 Ok(1)
             }
         }
+        Cmd::Approve {
+            host,
+            id,
+            decision,
+            scope,
+            target_kind,
+            target_value,
+            precondition,
+            granted_by,
+            granted_at,
+            expires_at,
+            transfer,
+            residual_risk,
+            resolved_by,
+            superseded_by,
+            if_generation,
+            allow_secrets,
+        } => {
+            let store = open_store(&cli.root)?;
+            let record = store
+                .approve(ApproveRequest {
+                    host: host.clone(),
+                    id: id.clone(),
+                    decision: decision.as_store(),
+                    scope: scope.clone(),
+                    target: ApprovalTarget {
+                        kind: target_kind.as_store(),
+                        value: target_value.clone(),
+                    },
+                    preconditions: precondition.clone(),
+                    granted_by: granted_by.clone(),
+                    granted_at: granted_at.clone(),
+                    expires_at: expires_at.clone(),
+                    transfer: transfer.clone(),
+                    residual_risks: residual_risk.clone(),
+                    resolved_by: resolved_by.clone(),
+                    superseded_by: superseded_by.clone(),
+                    if_generation: *if_generation,
+                    allow_secrets: *allow_secrets,
+                })
+                .map_err(|err| err.to_string())?;
+            emit(
+                cli.format,
+                &serde_json::to_value(&record).map_err(|err| err.to_string())?,
+                &format!(
+                    "{} (generation {}, {} approval(s) declared)",
+                    record.id,
+                    record.generation,
+                    record.approvals.len()
+                ),
+            );
+            Ok(0)
+        }
+        Cmd::Approvals {
+            include_inactive,
+            at,
+            host,
+            scope,
+            decision,
+        } => {
+            let store = open_store(&cli.root)?;
+            let views = store
+                .approvals(&ApprovalQuery {
+                    at: at.clone(),
+                    include_inactive: *include_inactive,
+                    host: host.clone(),
+                    scope: scope.clone(),
+                    decision: decision.map(|d| d.as_store()),
+                })
+                .map_err(|err| err.to_string())?;
+            emit(
+                cli.format,
+                &serde_json::to_value(&views).map_err(|err| err.to_string())?,
+                &format_approvals_text(&views),
+            );
+            Ok(0)
+        }
+        Cmd::Chain { id } => {
+            let store = open_store(&cli.root)?;
+            let chain = store.evidence_chain(id).map_err(|err| err.to_string())?;
+            emit(
+                cli.format,
+                &serde_json::to_value(&chain).map_err(|err| err.to_string())?,
+                &format_chain_text(&chain),
+            );
+            Ok(0)
+        }
+        Cmd::Resolution { id, at } => {
+            let store = open_store(&cli.root)?;
+            let resolution = store
+                .resolution_at(id, at.as_deref())
+                .map_err(|err| err.to_string())?;
+            emit(
+                cli.format,
+                &serde_json::to_value(&resolution).map_err(|err| err.to_string())?,
+                &format!(
+                    "{}: {}{}",
+                    resolution.id,
+                    resolution.status.as_str(),
+                    resolution
+                        .reason
+                        .as_deref()
+                        .map(|r| format!(" ({r})"))
+                        .unwrap_or_default()
+                ),
+            );
+            Ok(0)
+        }
     }
 }
 
@@ -804,6 +1022,68 @@ fn search_hits_json(hits: &[kb_store::SearchHit]) -> serde_json::Value {
     )
 }
 
+/// Human-readable text for approval views: state first, then the ruling.
+fn format_approvals_text(views: &[kb_store::ApprovalView]) -> String {
+    if views.is_empty() {
+        return "(no effective approvals)".to_string();
+    }
+    views
+        .iter()
+        .map(|view| {
+            let state = approval_state_label(view.approval.state.as_ref());
+            format!(
+                "{}/{} [{}] {} -> {}:{}",
+                view.host,
+                view.approval.id,
+                state,
+                view.approval.decision.as_str(),
+                view.approval.target.kind.as_str(),
+                view.approval.target.value
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Compact label for a read-time approval state.
+fn approval_state_label(state: Option<&kb_store::ApprovalState>) -> String {
+    match state {
+        None => "unassessed".to_string(),
+        Some(state) => match &state.reason {
+            Some(reason) => format!("{}: {reason}", state.status.as_str()),
+            None => state.status.as_str().to_string(),
+        },
+    }
+}
+
+/// Human-readable text for a conclusion -> evidence chain.
+fn format_chain_text(chain: &kb_store::EvidenceChain) -> String {
+    let mut out = format!("{} [{}]", chain.root, chain.status.as_str());
+    if let Some(effective) = chain.effective {
+        out.push_str(&format!(" effective={effective}"));
+    }
+    if let Some(reason) = &chain.reason {
+        out.push_str(&format!(" ({reason})"));
+    }
+    for link in &chain.links {
+        let status = link
+            .status
+            .map(|status| format!("[{}] ", status.as_str()))
+            .unwrap_or_else(|| "[missing] ".to_string());
+        out.push_str(&format!(
+            "\n  {}{} <- {}{}",
+            "  ".repeat(link.depth.saturating_sub(1)),
+            link.to,
+            link.from,
+            link.reason
+                .as_deref()
+                .map(|reason| format!(" ({status}{reason})"))
+                .unwrap_or_else(|| format!(" ({status}ok)"))
+        ));
+    }
+    out
+}
+
 /// Human-readable multi-line rendering for `get`.
 fn format_record_text(record: &kb_store::Record) -> String {
     let mut out = format!(
@@ -829,6 +1109,14 @@ fn format_record_text(record: &kb_store::Record) -> String {
     }
     if let Some(target) = &record.superseded_by {
         out.push_str(&format!("\nsuperseded_by: {target}"));
+    }
+    for approval in &record.approvals {
+        out.push_str(&format!(
+            "\napproval {} [{}] {}",
+            approval.id,
+            approval_state_label(approval.state.as_ref()),
+            approval.decision.as_str()
+        ));
     }
     // Read-time currency (KB-R11): only ineffective verifications add a
     // line, so effective records render exactly as before.

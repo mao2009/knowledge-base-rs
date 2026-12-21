@@ -67,8 +67,17 @@ pub enum StoreError {
     /// Self-claim promotion refused (spec: AI self-report alone never verifies).
     #[error("self-claim promotion refused: {0}")]
     SelfClaim(String),
-    /// Unknown `schema_version`: fail closed (expected 1).
-    #[error("unknown schema_version {0}: fail-closed (expected 1)")]
+    /// Approval declaration rejected before writing (KB-R40..KB-R49).
+    ///
+    /// The payload is a safe descriptor (field name, validated id, reason),
+    /// never an offending free-text value.
+    #[error("invalid approval: {0}")]
+    InvalidApproval(String),
+    /// Reference to an approval id that does not exist.
+    #[error("approval '{0}' not found")]
+    UnknownApproval(String),
+    /// Unknown `schema_version`: fail closed (supported: 1 and 2).
+    #[error("unknown schema_version {0}: fail-closed (supported: 1 base, 2 approvals)")]
     UnknownSchema(u32),
     /// Canonical file that cannot be parsed or fails integrity checks.
     #[error("corrupt record file '{path}': {reason}")]

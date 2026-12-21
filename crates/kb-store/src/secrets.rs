@@ -91,6 +91,31 @@ pub fn record_contains_secret(record: &crate::model::Record) -> bool {
             return true;
         }
     }
+    // Approval declarations are free-text-bearing content fields (owner
+    // label, risks, transfer/resolution links, target identity): scan every
+    // string surface so a ruling cannot smuggle a secret past the gate.
+    for approval in &record.approvals {
+        if contains_secret(&approval.id)
+            || contains_secret(&approval.target.value)
+            || contains_secret(&approval.granted_by)
+            || contains_secret(&approval.granted_at)
+            || approval.expires_at.as_deref().is_some_and(contains_secret)
+            || approval.transfer.as_deref().is_some_and(contains_secret)
+            || approval.resolved_by.as_deref().is_some_and(contains_secret)
+            || approval
+                .superseded_by
+                .as_deref()
+                .is_some_and(contains_secret)
+            || approval.scope.iter().any(|s| contains_secret(s))
+            || approval.residual_risks.iter().any(|s| contains_secret(s))
+            || approval
+                .preconditions
+                .iter()
+                .any(|pin| contains_secret(&pin.id) || contains_secret(&pin.content_hash))
+        {
+            return true;
+        }
+    }
     false
 }
 

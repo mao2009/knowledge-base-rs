@@ -20,8 +20,10 @@ use crate::error::StoreError;
 use crate::index::{Index, INDEX_VERSION};
 use crate::lock::LockGuard;
 use crate::model::{
-    can_transition, content_hash, filename_for, is_content_frozen, validate_id, Effectiveness,
-    EvidencePin, Kind, Record, Status, Verification, CURRENT_SCHEMA_VERSION, ID_SHAPE_HINT,
+    can_transition, content_hash, filename_for, is_content_frozen, is_supported_schema,
+    is_timestamp, validate_id, Approval, ApprovalDecision, ApprovalErrorClass, ApprovalState,
+    ApprovalStatus, ApprovalTarget, ApprovalTargetKind, Effectiveness, EvidencePin, Kind, Record,
+    Resolution, ResolutionStatus, Status, Verification, CURRENT_SCHEMA_VERSION, ID_SHAPE_HINT,
 };
 use crate::search::{self, SearchHit, SearchQuery};
 use crate::secrets::record_contains_secret;
@@ -97,6 +99,131 @@ pub struct ListFilter {
     pub tag: Option<String>,
 }
 
+/// Input for [`Store::approve`].
+///
+/// The store captures precondition pins itself (callers pass evidence IDs,
+/// never hash values), so a ruling cannot forge the identity it claims to
+/// have reviewed. Structural rules (scope, target, self-approval, deferral
+/// transfer, timestamps) are enforced before writing; nothing here can mark
+/// the approval effective.
+#[derive(Debug, Clone)]
+pub struct ApproveRequest {
+    /// Record whose front matter hosts the ruling (must be editable).
+    pub host: String,
+    pub id: String,
+    pub decision: ApprovalDecision,
+    /// Record ids covered by the ruling (must exist; host excluded).
+    pub scope: Vec<String>,
+    pub target: ApprovalTarget,
+    /// Evidence ids pinned as preconditions at approval time.
+    pub preconditions: Vec<String>,
+    /// Unauthenticated owner label (never proof of identity).
+    pub granted_by: String,
+    /// Canonical UTC timestamp; defaults to now.
+    pub granted_at: Option<String>,
+    pub expires_at: Option<String>,
+    /// Follow-up target (required for `deferred`).
+    pub transfer: Option<String>,
+    pub residual_risks: Vec<String>,
+    /// Explicit resolver (approval id or issue reference).
+    pub resolved_by: Option<String>,
+    pub superseded_by: Option<String>,
+    pub if_generation: Option<u64>,
+    pub allow_secrets: bool,
+}
+
+/// Filters for [`Store::approvals`].
+#[derive(Debug, Clone, Default)]
+pub struct ApprovalQuery {
+    /// Injectable evaluation clock (canonical UTC timestamp); defaults to
+    /// the current time. Expiry never uses a hidden clock (KB-R43).
+    pub at: Option<String>,
+    /// Include non-pass states (expired / revoked / superseded /
+    /// ineffective, including deferrals). Default: effective approvals only.
+    pub include_inactive: bool,
+    /// Only approvals hosted by this record.
+    pub host: Option<String>,
+    /// Only approvals that actually cover this record: listed in `scope`
+    /// AND the target identity resolves to it (KB-R01).
+    pub scope: Option<String>,
+    /// Only this ruling outcome.
+    pub decision: Option<ApprovalDecision>,
+}
+
+/// One approval with its host record and read-time state.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ApprovalView {
+    /// Record hosting the ruling.
+    pub host: String,
+    #[serde(flatten)]
+    pub approval: Approval,
+}
+
+/// One edge of a conclusion -> evidence -> target chain (KB-R50).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EvidenceLink {
+    /// Record citing the evidence.
+    pub from: String,
+    /// Evidence record targeted by the edge.
+    pub to: String,
+    /// Current status of the evidence (`None` when it is missing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<Status>,
+    /// Whether the citer pinned this evidence (`None`: legacy pin-less).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+    /// Whether the pinned content hash still matches (`None`: no pin).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash_matches: Option<bool>,
+    /// Effectiveness of the evidence when it is itself `verified`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective: Option<bool>,
+    /// Why this edge is not a valid ground (missing/dead/stale/cycle/...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Distance from the root (root's direct evidence is 1).
+    pub depth: usize,
+}
+
+/// Conclusion -> evidence -> target chain for one record (KB-R50).
+///
+/// This is traceability only: every edge is checked deterministically
+/// (existence, liveness, pin identity); whether the evidence *semantically*
+/// supports the conclusion stays Issue #2 and is never judged here.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EvidenceChain {
+    pub root: String,
+    pub status: Status,
+    /// Effectiveness of the root when it is `verified`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub links: Vec<EvidenceLink>,
+}
+
+/// Severity of an [`ApprovalIssue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalSeverity {
+    /// Structural: the declaration is unusable (fails validation).
+    Error,
+    /// Lifecycle: the declaration is well-formed but currently no pass.
+    Warning,
+}
+
+/// One machine-readable approval finding (KB-R40..KB-R49).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ApprovalIssue {
+    pub class: ApprovalErrorClass,
+    pub severity: ApprovalSeverity,
+    /// Record hosting the approval.
+    pub host: String,
+    /// Approval id (may be invalid; consumers key on class + host).
+    pub approval: String,
+    pub message: String,
+}
+
 /// Result of [`Store::validate`].
 #[derive(Debug, Clone, Default)]
 pub struct ValidationReport {
@@ -114,6 +241,13 @@ pub struct ValidationReport {
     /// `deny_warnings` policy (same contract as the knowledge-base
     /// validator: errors fail, warnings stay warnings unless strict).
     pub warnings: Vec<String>,
+    /// Structured approval findings (same content as the approval entries
+    /// pushed into `errors` / `warnings`, machine-readable).
+    pub approval_issues: Vec<ApprovalIssue>,
+    /// Approvals whose `expires_at` is at or before the evaluation clock.
+    /// Kept separate from structural errors: expiry is a lifecycle state
+    /// (KB-R43), reported as a warning unless `--strict`.
+    pub expired_approvals: Vec<String>,
 }
 
 impl ValidationReport {
@@ -273,6 +407,7 @@ impl Store {
             related: input.related,
             supersedes: None,
             superseded_by: None,
+            approvals: vec![],
             verification: None,
             effectiveness: None,
             body: input.body,
@@ -288,9 +423,12 @@ impl Store {
     pub fn get(&self, id: &str) -> Result<Record, StoreError> {
         let path = self.record_path(id)?;
         let mut record = self.read_record(&path, Some(id))?;
-        if record.status == Status::Verified {
+        if record.status == Status::Verified || !record.approvals.is_empty() {
             let all = self.read_all_map()?;
-            record.effectiveness = Some(assess_effectiveness(&record, &all));
+            if record.status == Status::Verified {
+                record.effectiveness = Some(assess_effectiveness(&record, &all));
+            }
+            attach_approval_states(&mut record, &all, &now_rfc3339());
         }
         Ok(record)
     }
@@ -301,14 +439,17 @@ impl Store {
     /// MCP `get_verified_decisions`) filter on `effectiveness.effective`.
     pub fn list(&self, filter: &ListFilter) -> Result<Vec<Record>, StoreError> {
         let mut records = self.read_all_sorted()?;
-        // Effectiveness evidence must resolve against the whole store, not
-        // the filtered subset (a filter may exclude the evidence itself).
-        let all: Option<BTreeMap<String, Record>> =
-            if records.iter().any(|r| r.status == Status::Verified) {
-                Some(records.iter().map(|r| (r.id.clone(), r.clone())).collect())
-            } else {
-                None
-            };
+        // Effectiveness / approval evidence must resolve against the whole
+        // store, not the filtered subset (a filter may exclude the evidence
+        // itself).
+        let needs_all = records
+            .iter()
+            .any(|r| r.status == Status::Verified || !r.approvals.is_empty());
+        let all: Option<BTreeMap<String, Record>> = if needs_all {
+            Some(records.iter().map(|r| (r.id.clone(), r.clone())).collect())
+        } else {
+            None
+        };
         records.retain(|record| {
             if !filter.kinds.is_empty() && !filter.kinds.contains(&record.kind) {
                 return false;
@@ -329,10 +470,12 @@ impl Store {
             true
         });
         if let Some(all) = &all {
+            let at = now_rfc3339();
             for record in &mut records {
                 if record.status == Status::Verified {
                     record.effectiveness = Some(assess_effectiveness(record, all));
                 }
+                attach_approval_states(record, all, &at);
             }
         }
         Ok(records)
@@ -635,6 +778,136 @@ impl Store {
         Ok(record)
     }
 
+    /// Add a declarative Owner ruling to `host`'s front matter (KB-F01).
+    ///
+    /// This is the only writer of approvals: validate / import / search /
+    /// MCP / verify never synthesize one (KB-R48). The ruling is a
+    /// declaration only: `granted_by` is an unauthenticated label and the
+    /// read-time state is never persisted. Structural rules are enforced
+    /// before writing (scope, target binding, precondition pins, transfer
+    /// for deferrals, no self-approval, reference/cycle checks); a written
+    /// approval may still become ineffective later when its target changes.
+    pub fn approve(&self, req: ApproveRequest) -> Result<Record, StoreError> {
+        validate_id(&req.host)?;
+        let _lock = LockGuard::acquire(&self.kb_dir())?;
+        let host_path = self.record_path(&req.host)?;
+        let mut host = self.read_record(&host_path, Some(&req.host))?;
+        check_generation(&host, req.if_generation)?;
+        if is_content_frozen(host.status) {
+            return Err(StoreError::ReadOnlyStatus(
+                host.id.clone(),
+                host.status.as_str().to_string(),
+            ));
+        }
+        let all = self.read_all_map()?;
+        let granted_at = req.granted_at.clone().unwrap_or_else(now_rfc3339);
+        let approval = build_approval(&req, &host, &all, granted_at)?;
+        host.approvals.push(approval);
+        // Approval-bearing records are written as schema 2 so old binaries
+        // fail closed instead of dropping the ruling on rewrite (KB-R49).
+        host.schema_version = host.canonical_schema_version();
+        host.generation += 1;
+        let now = now_rfc3339();
+        host.updated_at = now.clone();
+        self.check_record_writable(&host, req.allow_secrets)?;
+        self.write_record_unlocked(&host)?;
+        // Expose the read-time state on the returned copy (never persisted).
+        // Assess against the *current* clock: a past granted_at/expires_at
+        // window must already read as expired (KB-R43).
+        attach_approval_states(&mut host, &all, &now);
+        Ok(host)
+    }
+
+    /// Effective approvals (by default) with their read-time state.
+    ///
+    /// `include_inactive` exposes every state, including deferrals with their
+    /// distinct "not a pass" reason (KB-R44). Expiry uses `query.at` when
+    /// given, never a hidden clock (KB-R43).
+    pub fn approvals(&self, query: &ApprovalQuery) -> Result<Vec<ApprovalView>, StoreError> {
+        let at = resolve_clock(query.at.as_deref())?;
+        let all = self.read_all_map()?;
+        let mut views = Vec::new();
+        for host in all.values() {
+            if let Some(filter) = &query.host {
+                if &host.id != filter {
+                    continue;
+                }
+            }
+            for approval in &host.approvals {
+                let mut approval = approval.clone();
+                approval.state = Some(assess_approval(&approval, &host.id, host.status, &all, &at));
+                if let Some(scope) = &query.scope {
+                    // Scope membership alone is not coverage: the target
+                    // identity must resolve to that record too (KB-R01).
+                    let covered = all
+                        .get(scope)
+                        .is_some_and(|record| approval_covers(&approval, record));
+                    if !covered {
+                        continue;
+                    }
+                }
+                if let Some(decision) = query.decision {
+                    if approval.decision != decision {
+                        continue;
+                    }
+                }
+                if !query.include_inactive
+                    && !approval.state.as_ref().is_some_and(ApprovalState::is_pass)
+                {
+                    continue;
+                }
+                views.push(ApprovalView {
+                    host: host.id.clone(),
+                    approval,
+                });
+            }
+        }
+        views.sort_by(|a, b| (&a.host, &a.approval.id).cmp(&(&b.host, &b.approval.id)));
+        Ok(views)
+    }
+
+    /// True when `record_id` is covered by at least one currently-active
+    /// approval. Deferred, rejected, expired and otherwise ineffective
+    /// rulings never count (KB-R44).
+    pub fn has_active_approval(&self, record_id: &str) -> Result<bool, StoreError> {
+        Ok(self
+            .approvals(&ApprovalQuery {
+                scope: Some(record_id.to_string()),
+                ..ApprovalQuery::default()
+            })?
+            .iter()
+            .any(|view| {
+                view.approval
+                    .state
+                    .as_ref()
+                    .is_some_and(ApprovalState::is_pass)
+            }))
+    }
+
+    /// Resolution classification of one record (KB-F03 / KB-R45).
+    pub fn resolution(&self, id: &str) -> Result<Resolution, StoreError> {
+        self.resolution_at(id, None)
+    }
+
+    /// Resolution classification with an injectable clock for deferral expiry.
+    pub fn resolution_at(&self, id: &str, at: Option<&str>) -> Result<Resolution, StoreError> {
+        let at = resolve_clock(at)?;
+        let all = self.read_all_map()?;
+        let record = all
+            .get(id)
+            .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
+        Ok(classify_resolution(record, &all, &at))
+    }
+
+    /// Conclusion -> evidence -> target chain for one record (KB-R50).
+    pub fn evidence_chain(&self, id: &str) -> Result<EvidenceChain, StoreError> {
+        let all = self.read_all_map()?;
+        let record = all
+            .get(id)
+            .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
+        Ok(build_evidence_chain(record, &all))
+    }
+
     /// Substring search over the canonical files with verified-first ranking.
     ///
     /// Ineffective `verified` records (KB-R11: dead evidence) are demoted to
@@ -714,6 +987,16 @@ impl Store {
     /// *errors* (reindex for drift, fix files for the rest). Healthy
     /// legacy records (pin-less but live) pass clean.
     pub fn validate(&self) -> Result<ValidationReport, StoreError> {
+        self.validate_at(None)
+    }
+
+    /// Validate with an injectable expiry clock (`--at`), KB-R43.
+    ///
+    /// Expiry is evaluated against `at` (canonical UTC timestamp, default
+    /// now) and reported separately from structural errors: an expired
+    /// approval is a lifecycle state, not corruption.
+    pub fn validate_at(&self, at: Option<&str>) -> Result<ValidationReport, StoreError> {
+        let at = resolve_clock(at)?;
         let mut report = ValidationReport::default();
         let mut ids: BTreeMap<String, Record> = BTreeMap::new();
         for path in self.record_files()? {
@@ -798,26 +1081,29 @@ impl Store {
         // back leaves "what replaces this" ambiguous, so no member of the
         // cycle can ever be read as currently effective knowledge. Report
         // each cycle once, starting from its smallest id (deterministic).
-        for start in ids.keys() {
-            let mut path = vec![start.clone()];
-            let mut cur = start.clone();
-            while let Some(next) = ids.get(&cur).and_then(|r| r.superseded_by.clone()) {
-                if let Some(pos) = path.iter().position(|p| *p == next) {
-                    let cycle = &path[pos..];
-                    if cycle.iter().min() == Some(start) {
-                        let mut shown = cycle.to_vec();
-                        shown.push(next);
-                        report.errors.push(format!(
-                            "superseded_by cycle: {} (replacement chain loops; break it by pointing one record at a live entry)",
-                            shown.join(" -> ")
-                        ));
-                    }
-                    break;
-                }
-                path.push(next.clone());
-                cur = next;
-            }
+        let record_edges: BTreeMap<String, Vec<String>> = ids
+            .iter()
+            .filter_map(|(id, record)| {
+                record
+                    .superseded_by
+                    .clone()
+                    .map(|target| (id.clone(), vec![target]))
+            })
+            .collect();
+        for cycle in cycle_paths(&record_edges) {
+            let mut shown = cycle.clone();
+            shown.push(cycle[0].clone());
+            report.errors.push(format!(
+                "superseded_by cycle: {} (replacement chain loops; break it by pointing one record at a live entry)",
+                shown.join(" -> ")
+            ));
         }
+
+        // Owner-ruling lifecycle (KB-F01/F03, KB-R40..KB-R49): structural
+        // problems are errors, lifecycle findings (target moved, dead
+        // precondition, expiry, deferral) are warnings that are never a
+        // pass. Expiry uses the injected clock `at`, not a hidden one.
+        validate_approvals(&ids, &at, &mut report);
 
         match self.load_index() {
             Err(err) => report.errors.push(format!(
@@ -902,7 +1188,17 @@ impl Store {
         allow_secrets: bool,
         trust_verified: bool,
     ) -> Result<ImportReport, StoreError> {
-        let records: Vec<Record> = serde_json::from_str(payload)?;
+        let mut records: Vec<Record> = serde_json::from_str(payload)?;
+        if !trust_verified {
+            // Owner rulings never cross an untrusted import boundary
+            // (KB-R48): drop them before validation so a foreign payload
+            // cannot inject a ruling that scopes local records. Trusted
+            // (own-backup) imports keep the declarations, which are still
+            // re-assessed locally and never trusted as proof.
+            for record in &mut records {
+                record.approvals.clear();
+            }
+        }
         let _lock = LockGuard::acquire(&self.kb_dir())?;
         let mut report = ImportReport::default();
         // Per-record first errors, kept in payload order. `None` means the
@@ -1041,7 +1337,7 @@ impl Store {
                 record.status = Status::Unverified;
             }
             // Normalize bookkeeping the importer must not forge.
-            if record.schema_version != CURRENT_SCHEMA_VERSION {
+            if !is_supported_schema(record.schema_version) {
                 fail(
                     &mut ok,
                     &mut first_error,
@@ -1218,7 +1514,7 @@ impl Store {
         trust_peers: Option<&BTreeMap<String, Status>>,
     ) -> Result<(), StoreError> {
         validate_id(&record.id)?;
-        if record.schema_version != CURRENT_SCHEMA_VERSION {
+        if !is_supported_schema(record.schema_version) {
             return Err(StoreError::UnknownSchema(record.schema_version));
         }
         if record.title.trim().is_empty() {
@@ -1257,6 +1553,30 @@ impl Store {
                         record.id
                     ),
                 })?;
+            }
+        }
+        // Approval id slots are ID-shaped too; free text there would bypass
+        // validation and secret scanning (KB-R48). Lifecycle rules are
+        // re-checked by `validate` after import.
+        for approval in &record.approvals {
+            let check = |value: &str, field: &str| {
+                validate_id(value).map_err(|_| StoreError::Corrupt {
+                    path: "<import>".to_string(),
+                    reason: format!(
+                        "record '{}' approval '{}' has invalid reference in '{field}': {ID_SHAPE_HINT}",
+                        record.id, approval.id
+                    ),
+                })
+            };
+            check(&approval.id, "approval id")?;
+            for entry in &approval.scope {
+                check(entry, "approval scope")?;
+            }
+            for pin in &approval.preconditions {
+                check(&pin.id, "approval precondition")?;
+            }
+            if approval.target.kind == ApprovalTargetKind::Record {
+                check(&approval.target.value, "approval target")?;
             }
         }
         self.check_record_writable(record, allow_secrets)?;
@@ -1628,6 +1948,953 @@ fn check_evidence_inner(
     None
 }
 
+/// Resolve the evaluation clock: a validated injected `--at`, else now.
+fn resolve_clock(at: Option<&str>) -> Result<String, StoreError> {
+    match at {
+        Some(value) => {
+            if !is_timestamp(value) {
+                return Err(StoreError::InvalidApproval(
+                    "clock must be UTC RFC 3339 'YYYY-MM-DDTHH:MM:SSZ'".to_string(),
+                ));
+            }
+            Ok(value.to_string())
+        }
+        None => Ok(now_rfc3339()),
+    }
+}
+
+/// True for an explicit Issue reference (`#41` or `41`), the only form that
+/// can represent an Issue closure. It never counts as a technical
+/// resolution (KB-R45).
+fn is_issue_ref(value: &str) -> bool {
+    let digits = value.strip_prefix('#').unwrap_or(value);
+    !digits.is_empty() && digits.len() <= 20 && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Outgoing lifecycle edges of one approval (transfer / resolution /
+/// supersession), used for cycle detection (KB-R47).
+fn approval_out_edges(approval: &Approval) -> Vec<String> {
+    let mut out = Vec::new();
+    for value in [
+        approval.transfer.as_ref(),
+        approval.resolved_by.as_ref(),
+        approval.superseded_by.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        out.push(value.clone());
+    }
+    out
+}
+
+/// Lifecycle graph of every approval in the store.
+fn approval_edges(all: &BTreeMap<String, Record>) -> BTreeMap<String, Vec<String>> {
+    let mut edges = BTreeMap::new();
+    for record in all.values() {
+        for approval in &record.approvals {
+            edges.insert(approval.id.clone(), approval_out_edges(approval));
+        }
+    }
+    edges
+}
+
+/// Simple cycles in a directed graph, each canonicalized to start at its
+/// smallest node and reported once (deterministic).
+fn cycle_paths(edges: &BTreeMap<String, Vec<String>>) -> Vec<Vec<String>> {
+    fn walk(
+        node: &str,
+        edges: &BTreeMap<String, Vec<String>>,
+        path: &mut Vec<String>,
+        found: &mut BTreeSet<Vec<String>>,
+    ) {
+        if path.len() > 64 {
+            return;
+        }
+        for next in edges.get(node).into_iter().flatten() {
+            if let Some(pos) = path.iter().position(|entry| entry == next) {
+                let mut cycle = path[pos..].to_vec();
+                if let Some((min, _)) = cycle.iter().enumerate().min_by_key(|(_, value)| *value) {
+                    cycle.rotate_left(min);
+                }
+                found.insert(cycle);
+            } else {
+                path.push(next.clone());
+                walk(next, edges, path, found);
+                path.pop();
+            }
+        }
+    }
+    let mut found = BTreeSet::new();
+    let mut path = Vec::new();
+    for start in edges.keys() {
+        path.push(start.clone());
+        walk(start, edges, &mut path, &mut found);
+        path.pop();
+    }
+    found.into_iter().collect()
+}
+
+/// The first cycle reachable from `start`, if any.
+fn reachable_cycle(start: &str, edges: &BTreeMap<String, Vec<String>>) -> Option<Vec<String>> {
+    let mut reachable = BTreeSet::new();
+    let mut stack = vec![start.to_string()];
+    while let Some(node) = stack.pop() {
+        if !reachable.insert(node.clone()) {
+            continue;
+        }
+        for next in edges.get(&node).into_iter().flatten() {
+            stack.push(next.clone());
+        }
+    }
+    let sub: BTreeMap<String, Vec<String>> = edges
+        .iter()
+        .filter(|(node, _)| reachable.contains(*node))
+        .map(|(node, targets)| {
+            (
+                node.clone(),
+                targets
+                    .iter()
+                    .filter(|target| reachable.contains(*target))
+                    .cloned()
+                    .collect(),
+            )
+        })
+        .collect();
+    cycle_paths(&sub).into_iter().next()
+}
+
+/// Build one approval from a request, enforcing every structural rule that
+/// can be decided at grant time (KB-R40..KB-R48).
+fn build_approval(
+    req: &ApproveRequest,
+    host: &Record,
+    all: &BTreeMap<String, Record>,
+    granted_at: String,
+) -> Result<Approval, StoreError> {
+    let invalid =
+        |reason: String| StoreError::InvalidApproval(format!("host '{}': {reason}", host.id));
+    validate_id(&req.id).map_err(|_| invalid(format!("approval id {ID_SHAPE_HINT}")))?;
+    if all
+        .values()
+        .any(|record| record.approvals.iter().any(|a| a.id == req.id))
+    {
+        return Err(invalid(format!("approval id '{}' already exists", req.id)));
+    }
+    if req.scope.is_empty() {
+        return Err(invalid("scope must not be empty".to_string()));
+    }
+    for entry in &req.scope {
+        validate_id(entry).map_err(|_| invalid(format!("scope entry {ID_SHAPE_HINT}")))?;
+        if !all.contains_key(entry.as_str()) {
+            return Err(StoreError::NotFound(entry.clone()));
+        }
+    }
+    if req.scope.iter().any(|entry| entry == &host.id) {
+        return Err(invalid(
+            "an approval cannot scope its own host record".to_string(),
+        ));
+    }
+    if req.target.value.trim().is_empty() {
+        return Err(invalid("target value must not be empty".to_string()));
+    }
+    match req.target.kind {
+        ApprovalTargetKind::Record => {
+            validate_id(&req.target.value)
+                .map_err(|_| invalid(format!("target record id {ID_SHAPE_HINT}")))?;
+            if !all.contains_key(req.target.value.as_str()) {
+                return Err(StoreError::NotFound(req.target.value.clone()));
+            }
+            if req.target.value == host.id {
+                return Err(invalid(
+                    "an approval cannot target its own host record".to_string(),
+                ));
+            }
+            if !req.scope.contains(&req.target.value) {
+                return Err(invalid("target record must be listed in scope".to_string()));
+            }
+        }
+        ApprovalTargetKind::Commit => {
+            let referenced = req.scope.iter().any(|entry| {
+                all.get(entry.as_str())
+                    .is_some_and(|record| record.commits.iter().any(|c| c == &req.target.value))
+            });
+            if !referenced {
+                return Err(invalid(format!(
+                    "commit target '{}' is not referenced by any scoped record",
+                    req.target.value
+                )));
+            }
+        }
+    }
+    let mut pins: Vec<EvidencePin> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for id in &req.preconditions {
+        validate_id(id).map_err(|_| invalid(format!("precondition id {ID_SHAPE_HINT}")))?;
+        if !seen.insert(id.clone()) {
+            return Err(invalid(format!("duplicate precondition '{id}'")));
+        }
+        if id == &host.id {
+            return Err(invalid(
+                "an approval cannot cite its own host as a precondition".to_string(),
+            ));
+        }
+        let evidence = all
+            .get(id.as_str())
+            .ok_or_else(|| StoreError::UnknownEvidence(id.clone()))?;
+        if matches!(evidence.status, Status::Invalidated | Status::Superseded) {
+            return Err(StoreError::RevokedEvidence(id.clone()));
+        }
+        if evidence.status == Status::Disputed {
+            return Err(StoreError::DisputedEvidence(id.clone()));
+        }
+        pins.push(EvidencePin {
+            id: id.clone(),
+            generation: evidence.generation,
+            content_hash: content_hash(evidence),
+        });
+    }
+    // A record target is always identity-pinned by the store itself, so a
+    // caller cannot claim to have reviewed a different version (KB-R40).
+    if req.target.kind == ApprovalTargetKind::Record && !seen.contains(&req.target.value) {
+        let target = &all[&req.target.value];
+        pins.push(EvidencePin {
+            id: target.id.clone(),
+            generation: target.generation,
+            content_hash: content_hash(target),
+        });
+    }
+    if req.granted_by.trim().is_empty() {
+        return Err(invalid(
+            "granted_by must not be empty (it is an unauthenticated label)".to_string(),
+        ));
+    }
+    if !is_timestamp(&granted_at) {
+        return Err(invalid(
+            "granted_at must be UTC RFC 3339 'YYYY-MM-DDTHH:MM:SSZ'".to_string(),
+        ));
+    }
+    if let Some(expires_at) = &req.expires_at {
+        if !is_timestamp(expires_at) {
+            return Err(invalid(
+                "expires_at must be UTC RFC 3339 'YYYY-MM-DDTHH:MM:SSZ'".to_string(),
+            ));
+        }
+        if expires_at.as_str() <= granted_at.as_str() {
+            return Err(invalid("expires_at must be after granted_at".to_string()));
+        }
+    }
+    if req.decision == ApprovalDecision::Deferred
+        && req
+            .transfer
+            .as_deref()
+            .map_or(true, |t| t.trim().is_empty())
+    {
+        return Err(invalid(
+            "deferred approval requires a non-empty transfer target".to_string(),
+        ));
+    }
+    let known_approval = |value: &str| {
+        all.values()
+            .any(|record| record.approvals.iter().any(|a| a.id == value))
+    };
+    for (field, value, allow_issue) in [
+        ("resolved_by", req.resolved_by.as_deref(), true),
+        ("superseded_by", req.superseded_by.as_deref(), false),
+    ] {
+        if let Some(value) = value {
+            if value.trim().is_empty() {
+                return Err(invalid(format!("{field} must not be empty")));
+            }
+            if value == req.id {
+                return Err(invalid(format!(
+                    "{field} cannot reference the approval itself"
+                )));
+            }
+            if !known_approval(value) && !(allow_issue && is_issue_ref(value)) {
+                return Err(StoreError::UnknownApproval(value.to_string()));
+            }
+        }
+    }
+    let approval = Approval {
+        id: req.id.clone(),
+        decision: req.decision,
+        scope: req.scope.clone(),
+        target: req.target.clone(),
+        preconditions: pins,
+        granted_by: req.granted_by.clone(),
+        granted_at,
+        expires_at: req.expires_at.clone(),
+        transfer: req.transfer.clone(),
+        residual_risks: req.residual_risks.clone(),
+        resolved_by: req.resolved_by.clone(),
+        superseded_by: req.superseded_by.clone(),
+        state: None,
+    };
+    let mut edges = approval_edges(all);
+    edges.insert(approval.id.clone(), approval_out_edges(&approval));
+    if reachable_cycle(&approval.id, &edges).is_some() {
+        return Err(invalid(
+            "approval transfer/resolution chain would form a cycle".to_string(),
+        ));
+    }
+    Ok(approval)
+}
+
+/// Read-time state of one approval (KB-F01 / KB-R40..R49).
+///
+/// Never persists anything: it is a pure recomputation over the current
+/// records. Deferred and rejected rulings are `Ineffective` with a distinct
+/// class, so no caller can mistake them for a pass.
+fn assess_approval(
+    approval: &Approval,
+    host_id: &str,
+    host_status: Status,
+    all: &BTreeMap<String, Record>,
+    at: &str,
+) -> ApprovalState {
+    use ApprovalErrorClass as Class;
+    use ApprovalStatus as St;
+    if let Some(next) = &approval.superseded_by {
+        return ApprovalState {
+            status: St::Superseded,
+            reason: Some(format!("superseded by '{next}'")),
+            class: None,
+        };
+    }
+    if let Some(resolver) = &approval.resolved_by {
+        if is_issue_ref(resolver) {
+            return ApprovalState::ineffective(
+                St::Revoked,
+                Class::IssueCloseNotResolution,
+                format!(
+                    "Issue '{resolver}' is closed (an Issue close is not a technical resolution)"
+                ),
+            );
+        }
+        return ApprovalState {
+            status: St::Superseded,
+            reason: Some(format!("resolved by '{resolver}'")),
+            class: None,
+        };
+    }
+    if matches!(
+        host_status,
+        Status::Invalidated | Status::Superseded | Status::Disputed
+    ) {
+        return ApprovalState {
+            status: St::Revoked,
+            reason: Some(format!(
+                "host record '{host_id}' is {}",
+                host_status.as_str()
+            )),
+            class: None,
+        };
+    }
+    match approval.target.kind {
+        ApprovalTargetKind::Record => {
+            let target_id = &approval.target.value;
+            match all.get(target_id) {
+                None => {
+                    return ApprovalState::ineffective(
+                        St::Ineffective,
+                        Class::MissingTarget,
+                        format!("target record '{target_id}' is missing"),
+                    )
+                }
+                Some(target) => {
+                    if matches!(
+                        target.status,
+                        Status::Invalidated | Status::Superseded | Status::Disputed
+                    ) {
+                        return ApprovalState::ineffective(
+                            St::Ineffective,
+                            Class::TargetNotLive,
+                            format!("target record '{target_id}' is {}", target.status.as_str()),
+                        );
+                    }
+                    let Some(pin) = approval
+                        .preconditions
+                        .iter()
+                        .find(|pin| &pin.id == target_id)
+                    else {
+                        return ApprovalState::ineffective(
+                            St::Ineffective,
+                            Class::UnpinnedTarget,
+                            format!("target record '{target_id}' is not pinned (re-approve)"),
+                        );
+                    };
+                    if pin.content_hash != content_hash(target) {
+                        return ApprovalState::ineffective(
+                            St::Ineffective,
+                            Class::TargetMismatch,
+                            format!(
+                                "target record '{target_id}' changed since approval (reuse across versions is rejected)"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        ApprovalTargetKind::Commit => {
+            let sha = &approval.target.value;
+            let referenced = approval.scope.iter().any(|entry| {
+                all.get(entry.as_str())
+                    .is_some_and(|record| record.commits.iter().any(|commit| commit == sha))
+            });
+            if !referenced {
+                return ApprovalState::ineffective(
+                    St::Ineffective,
+                    Class::TargetMismatch,
+                    format!("commit '{sha}' is not referenced by any scoped record"),
+                );
+            }
+        }
+    }
+    for pin in &approval.preconditions {
+        match all.get(&pin.id) {
+            None => {
+                return ApprovalState::ineffective(
+                    St::Ineffective,
+                    Class::MissingPrecondition,
+                    format!("precondition '{}' is missing", pin.id),
+                )
+            }
+            Some(evidence) => {
+                if matches!(
+                    evidence.status,
+                    Status::Invalidated | Status::Superseded | Status::Disputed
+                ) {
+                    return ApprovalState::ineffective(
+                        St::Ineffective,
+                        Class::DeadPrecondition,
+                        format!("precondition '{}' is {}", pin.id, evidence.status.as_str()),
+                    );
+                }
+                if pin.content_hash != content_hash(evidence) {
+                    return ApprovalState::ineffective(
+                        St::Ineffective,
+                        Class::PreconditionMismatch,
+                        format!("precondition '{}' changed since approval", pin.id),
+                    );
+                }
+            }
+        }
+    }
+    // An evaluation clock before the grant time is never effective
+    // (KB-R02): granted_at is a lower bound, expires_at an upper one.
+    if is_timestamp(&approval.granted_at) && at < approval.granted_at.as_str() {
+        return ApprovalState::ineffective(
+            St::Ineffective,
+            Class::NotYetValid,
+            format!(
+                "clock '{at}' is before granted_at '{}'",
+                approval.granted_at
+            ),
+        );
+    }
+    if let Some(expires_at) = &approval.expires_at {
+        if expires_at.as_str() <= at {
+            let mut reason = format!("expired at '{expires_at}'");
+            if approval.decision == ApprovalDecision::Deferred {
+                if let Some(transfer) = &approval.transfer {
+                    reason.push_str(&format!(" (deferred to '{transfer}' was never a pass)"));
+                }
+            }
+            return ApprovalState::ineffective(St::Expired, Class::Expired, reason);
+        }
+    }
+    match approval.decision {
+        ApprovalDecision::Rejected => ApprovalState::ineffective(
+            St::Ineffective,
+            Class::RejectedNotPass,
+            "owner decision is rejected (not a pass)".to_string(),
+        ),
+        ApprovalDecision::Deferred => {
+            let reason = match approval.transfer.as_deref() {
+                Some(transfer) if !transfer.trim().is_empty() => {
+                    format!("deferred to '{transfer}' (not a pass)")
+                }
+                _ => "deferred without a transfer target (not a pass)".to_string(),
+            };
+            ApprovalState::ineffective(St::Ineffective, Class::DeferredNotPass, reason)
+        }
+        ApprovalDecision::Approved => ApprovalState::active(),
+    }
+}
+
+/// Attach read-time states to every hosted approval (never persisted).
+fn attach_approval_states(record: &mut Record, all: &BTreeMap<String, Record>, at: &str) {
+    if record.approvals.is_empty() {
+        return;
+    }
+    let host_id = record.id.clone();
+    let host_status = record.status;
+    for approval in &mut record.approvals {
+        approval.state = Some(assess_approval(approval, &host_id, host_status, all, at));
+    }
+}
+
+/// Every approval that actually covers `record`, with its host record.
+///
+/// Coverage = listed in `scope` AND the target identity resolves to the
+/// record; scope membership alone never covers a different target (KB-R01).
+fn scoped_approvals<'a>(
+    record: &Record,
+    all: &'a BTreeMap<String, Record>,
+) -> Vec<(&'a Record, &'a Approval)> {
+    all.values()
+        .flat_map(|host| host.approvals.iter().map(move |approval| (host, approval)))
+        .filter(|(_, approval)| approval_covers(approval, record))
+        .collect()
+}
+
+/// True when `approval` applies to `record`: in scope and target-bound.
+fn approval_covers(approval: &Approval, record: &Record) -> bool {
+    if !approval.scope.iter().any(|entry| entry == &record.id) {
+        return false;
+    }
+    match approval.target.kind {
+        ApprovalTargetKind::Record => approval.target.value == record.id,
+        ApprovalTargetKind::Commit => record
+            .commits
+            .iter()
+            .any(|commit| commit == &approval.target.value),
+    }
+}
+
+/// Resolution classification (KB-F03 / KB-R45). A deferral, a transfer, an
+/// Issue closure, unverified and unimplemented are all distinct from a real
+/// technical resolution, and only the latter is a pass.
+fn classify_resolution(record: &Record, all: &BTreeMap<String, Record>, at: &str) -> Resolution {
+    let mut deferral: Option<(String, String)> = None;
+    let mut issue_close: Option<String> = None;
+    for (host, approval) in scoped_approvals(record, all) {
+        let state = assess_approval(approval, &host.id, host.status, all, at);
+        if approval.decision == ApprovalDecision::Deferred
+            && approval
+                .transfer
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty())
+            && state.class == Some(ApprovalErrorClass::DeferredNotPass)
+        {
+            deferral = Some((
+                approval.transfer.clone().unwrap_or_default(),
+                state.reason.clone().unwrap_or_default(),
+            ));
+        }
+        if state.status != ApprovalStatus::Superseded {
+            if let Some(resolver) = &approval.resolved_by {
+                if is_issue_ref(resolver) {
+                    issue_close = Some(resolver.clone());
+                }
+            }
+        }
+    }
+    if let Some((transfer, reason)) = deferral {
+        return Resolution {
+            id: record.id.clone(),
+            status: ResolutionStatus::OwnerApprovedDeferral,
+            transfer: Some(transfer),
+            reason: Some(reason),
+        };
+    }
+    let effectiveness =
+        (record.status == Status::Verified).then(|| assess_effectiveness(record, all));
+    if record.status == Status::Verified && effectiveness.as_ref().is_some_and(|e| e.effective) {
+        return Resolution {
+            id: record.id.clone(),
+            status: ResolutionStatus::TechnicallyResolved,
+            transfer: None,
+            reason: None,
+        };
+    }
+    if record.status == Status::Superseded {
+        if let Some(target) = &record.superseded_by {
+            return Resolution {
+                id: record.id.clone(),
+                status: ResolutionStatus::FollowUpTransfer,
+                transfer: Some(target.clone()),
+                reason: Some(format!("superseded by '{target}' (follow-up transfer)")),
+            };
+        }
+    }
+    if let Some(issue) = issue_close {
+        return Resolution {
+            id: record.id.clone(),
+            status: ResolutionStatus::IssueClosedOnly,
+            transfer: None,
+            reason: Some(format!(
+                "Issue '{issue}' is closed; an Issue close is not a technical resolution"
+            )),
+        };
+    }
+    if matches!(record.kind, Kind::OpenQuestion | Kind::Hypothesis)
+        && record.evidence.is_empty()
+        && record.status == Status::Unverified
+    {
+        return Resolution {
+            id: record.id.clone(),
+            status: ResolutionStatus::Unimplemented,
+            transfer: None,
+            reason: Some("open matter with no evidence or implementation yet".to_string()),
+        };
+    }
+    let reason = if record.status == Status::Verified {
+        effectiveness
+            .and_then(|assessment| assessment.reason)
+            .or_else(|| Some("verified but no effective evidence".to_string()))
+    } else {
+        Some(format!("status is {}", record.status.as_str()))
+    };
+    Resolution {
+        id: record.id.clone(),
+        status: ResolutionStatus::Unverified,
+        transfer: None,
+        reason,
+    }
+}
+
+/// Conclusion -> evidence -> target chain (KB-F02 / KB-R50).
+///
+/// Deterministic traceability only: each edge reports existence, liveness,
+/// pin presence and hash identity. Whether the evidence semantically
+/// supports the conclusion is never judged here (Issue #2).
+fn build_evidence_chain(record: &Record, all: &BTreeMap<String, Record>) -> EvidenceChain {
+    let mut links = Vec::new();
+    let mut visiting = vec![record.id.clone()];
+    walk_evidence_chain(record, all, 1, &mut visiting, &mut links);
+    let assessment = (record.status == Status::Verified).then(|| assess_effectiveness(record, all));
+    EvidenceChain {
+        root: record.id.clone(),
+        status: record.status,
+        effective: assessment.as_ref().map(|a| a.effective),
+        reason: assessment.and_then(|a| a.reason),
+        links,
+    }
+}
+
+fn walk_evidence_chain(
+    from: &Record,
+    all: &BTreeMap<String, Record>,
+    depth: usize,
+    visiting: &mut Vec<String>,
+    links: &mut Vec<EvidenceLink>,
+) {
+    if depth > MAX_EFFECTIVENESS_DEPTH + 1 {
+        return;
+    }
+    let pins: Option<&[EvidencePin]> = from
+        .verification
+        .as_ref()
+        .and_then(|verification| verification.evidence_pins.as_deref());
+    for evidence_id in &from.evidence {
+        let evidence = all.get(evidence_id);
+        let pin = pins.and_then(|list| list.iter().find(|pin| &pin.id == evidence_id));
+        let mut link = EvidenceLink {
+            from: from.id.clone(),
+            to: evidence_id.clone(),
+            status: evidence.map(|record| record.status),
+            pinned: pins.map(|_| pin.is_some()),
+            hash_matches: pin
+                .zip(evidence)
+                .map(|(pin, record)| pin.content_hash == content_hash(record)),
+            effective: evidence
+                .filter(|record| record.status == Status::Verified)
+                .map(|record| assess_effectiveness(record, all).effective),
+            reason: None,
+            depth,
+        };
+        link.reason = match evidence {
+            None => Some("missing evidence".to_string()),
+            Some(evidence) => {
+                let mut reasons = Vec::new();
+                if matches!(
+                    evidence.status,
+                    Status::Invalidated | Status::Superseded | Status::Disputed
+                ) {
+                    reasons.push(format!("evidence is {}", evidence.status.as_str()));
+                }
+                if link.pinned == Some(false) {
+                    reasons.push("no verification pin".to_string());
+                }
+                if link.hash_matches == Some(false) {
+                    reasons.push("changed since verification".to_string());
+                }
+                if visiting.contains(evidence_id) {
+                    reasons.push("reference cycle".to_string());
+                }
+                if reasons.is_empty() {
+                    None
+                } else {
+                    Some(reasons.join("; "))
+                }
+            }
+        };
+        links.push(link);
+        if let Some(evidence) = evidence {
+            if evidence.status == Status::Verified
+                && !visiting.contains(evidence_id)
+                && depth <= MAX_EFFECTIVENESS_DEPTH
+            {
+                visiting.push(evidence.id.clone());
+                walk_evidence_chain(evidence, all, depth + 1, visiting, links);
+                visiting.pop();
+            }
+        }
+    }
+}
+
+/// Push one approval finding into both the human lists and the structured
+/// list. Errors fail validation; warnings stay warnings unless `--strict`.
+fn push_approval_issue(
+    report: &mut ValidationReport,
+    class: ApprovalErrorClass,
+    host: &str,
+    approval: &str,
+    message: String,
+) {
+    let severity = if class.is_structural() {
+        ApprovalSeverity::Error
+    } else {
+        ApprovalSeverity::Warning
+    };
+    let full = format!("approval '{host}/{approval}': {message}");
+    report.approval_issues.push(ApprovalIssue {
+        class,
+        severity,
+        host: host.to_string(),
+        approval: approval.to_string(),
+        message: full.clone(),
+    });
+    match severity {
+        ApprovalSeverity::Error => report.errors.push(full),
+        ApprovalSeverity::Warning => report.warnings.push(full),
+    }
+}
+
+/// Validate every approval declaration (KB-R40..KB-R49).
+fn validate_approvals(ids: &BTreeMap<String, Record>, at: &str, report: &mut ValidationReport) {
+    use ApprovalErrorClass as Class;
+    let all_ids: BTreeSet<String> = ids
+        .values()
+        .flat_map(|record| record.approvals.iter().map(|approval| approval.id.clone()))
+        .collect();
+    let mut seen: BTreeMap<String, String> = BTreeMap::new();
+    let mut had_error: BTreeSet<(String, String)> = BTreeSet::new();
+    for host in ids.values() {
+        for approval in &host.approvals {
+            {
+                let mut record_issue = |class: Class, message: String| {
+                    push_approval_issue(report, class, &host.id, &approval.id, message);
+                    if class.is_structural() {
+                        had_error.insert((host.id.clone(), approval.id.clone()));
+                    }
+                };
+                if validate_id(&approval.id).is_err() {
+                    record_issue(Class::InvalidId, format!("approval id {ID_SHAPE_HINT}"));
+                }
+                if let Some(previous) = seen.get(&approval.id) {
+                    record_issue(
+                        Class::DuplicateId,
+                        format!("approval id is also declared by host '{previous}'"),
+                    );
+                } else if validate_id(&approval.id).is_ok() {
+                    seen.insert(approval.id.clone(), host.id.clone());
+                }
+                if approval.scope.is_empty() {
+                    record_issue(Class::EmptyScope, "scope must not be empty".to_string());
+                }
+                for entry in &approval.scope {
+                    if validate_id(entry).is_err() {
+                        record_issue(Class::InvalidId, format!("scope entry {ID_SHAPE_HINT}"));
+                    } else if !ids.contains_key(entry) {
+                        record_issue(
+                            Class::UnknownScope,
+                            format!("scope entry '{entry}' is not a record"),
+                        );
+                    }
+                }
+                if approval.scope.iter().any(|entry| entry == &host.id) {
+                    record_issue(
+                        Class::SelfApproval,
+                        "approval scopes its own host record".to_string(),
+                    );
+                }
+                if approval.target.value.trim().is_empty() {
+                    record_issue(
+                        Class::MissingTarget,
+                        "target value must not be empty".to_string(),
+                    );
+                }
+                if approval.target.kind == ApprovalTargetKind::Record {
+                    if validate_id(&approval.target.value).is_err() {
+                        record_issue(
+                            Class::InvalidId,
+                            format!("target record id {ID_SHAPE_HINT}"),
+                        );
+                    } else if !ids.contains_key(&approval.target.value) {
+                        record_issue(
+                            Class::MissingTarget,
+                            format!("target record '{}' is missing", approval.target.value),
+                        );
+                    } else if !approval.scope.contains(&approval.target.value) {
+                        record_issue(
+                            Class::TargetOutOfScope,
+                            format!("target record '{}' is not in scope", approval.target.value),
+                        );
+                    }
+                    if approval.target.value == host.id {
+                        record_issue(
+                            Class::SelfApproval,
+                            "approval targets its own host record".to_string(),
+                        );
+                    }
+                }
+                if approval.granted_by.trim().is_empty() {
+                    record_issue(
+                        Class::InvalidField,
+                        "granted_by must not be empty (unauthenticated label)".to_string(),
+                    );
+                }
+                if !is_timestamp(&approval.granted_at) {
+                    record_issue(
+                        Class::InvalidTimestamp,
+                        "granted_at must be UTC RFC 3339 'YYYY-MM-DDTHH:MM:SSZ'".to_string(),
+                    );
+                }
+                if let Some(expires_at) = &approval.expires_at {
+                    if !is_timestamp(expires_at) {
+                        record_issue(
+                            Class::InvalidTimestamp,
+                            "expires_at must be UTC RFC 3339 'YYYY-MM-DDTHH:MM:SSZ'".to_string(),
+                        );
+                    } else if is_timestamp(&approval.granted_at)
+                        && expires_at.as_str() <= approval.granted_at.as_str()
+                    {
+                        record_issue(
+                            Class::InvalidTimestamp,
+                            "expires_at must be after granted_at".to_string(),
+                        );
+                    }
+                }
+                if approval.decision == ApprovalDecision::Deferred
+                    && approval
+                        .transfer
+                        .as_deref()
+                        .map_or(true, |t| t.trim().is_empty())
+                {
+                    record_issue(
+                        Class::DeferredWithoutTransfer,
+                        "deferred approval requires a non-empty transfer target".to_string(),
+                    );
+                }
+                let mut pin_ids = BTreeSet::new();
+                for pin in &approval.preconditions {
+                    if !pin_ids.insert(pin.id.as_str()) {
+                        record_issue(
+                            Class::InvalidField,
+                            format!("duplicate precondition '{}'", pin.id),
+                        );
+                    }
+                    if pin.id == host.id {
+                        record_issue(
+                            Class::SelfApproval,
+                            "approval cites its own host as a precondition".to_string(),
+                        );
+                    }
+                }
+                if let Some(value) = &approval.resolved_by {
+                    if value == &approval.id {
+                        record_issue(
+                            Class::SelfReference,
+                            "resolved_by references the approval itself".to_string(),
+                        );
+                    } else if !is_issue_ref(value) && !all_ids.contains(value) {
+                        record_issue(
+                            Class::UnknownReference,
+                            format!("resolved_by '{value}' names no approval or Issue reference"),
+                        );
+                    }
+                }
+                if let Some(value) = &approval.superseded_by {
+                    if value == &approval.id {
+                        record_issue(
+                            Class::SelfReference,
+                            "superseded_by references the approval itself".to_string(),
+                        );
+                    } else if !all_ids.contains(value) {
+                        record_issue(
+                            Class::UnknownReference,
+                            format!("superseded_by '{value}' names no approval"),
+                        );
+                    }
+                }
+                // Expiry is a fact about the clock, independent of which
+                // blocking condition the state machine reports first: a
+                // changed target must not hide an expired ruling (KB-R43).
+                let expired_at = approval
+                    .expires_at
+                    .as_deref()
+                    .filter(|expires| is_timestamp(expires) && *expires <= at);
+                if expired_at.is_some() {
+                    report
+                        .expired_approvals
+                        .push(format!("{}/{}", host.id, approval.id));
+                }
+                let state = assess_approval(approval, &host.id, host.status, ids, at);
+                let mut expiry_reported = false;
+                if let Some(class) = state.class {
+                    if class == Class::Expired {
+                        expiry_reported = true;
+                    }
+                    // Expiry is always reported; other lifecycle findings
+                    // are not duplicated after a structural error.
+                    if class == Class::Expired
+                        || !had_error.contains(&(host.id.clone(), approval.id.clone()))
+                    {
+                        push_approval_issue(
+                            report,
+                            class,
+                            &host.id,
+                            &approval.id,
+                            state.reason.clone().unwrap_or_default(),
+                        );
+                    }
+                }
+                if let Some(expires_at) = expired_at {
+                    if !expiry_reported {
+                        push_approval_issue(
+                            report,
+                            Class::Expired,
+                            &host.id,
+                            &approval.id,
+                            format!("expired at '{expires_at}'"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // Transfer / resolution / supersession chains must stay acyclic
+    // (KB-R47), reusing the same cycle check as `superseded_by`.
+    for cycle in cycle_paths(&approval_edges(ids)) {
+        let mut shown = cycle.clone();
+        shown.push(cycle[0].clone());
+        let host = seen.get(&cycle[0]).cloned().unwrap_or_default();
+        push_approval_issue(
+            report,
+            Class::ChainCycle,
+            &host,
+            &cycle[0],
+            format!(
+                "approval chain cycle: {} (transfer/resolution/supersede chain loops)",
+                shown.join(" -> ")
+            ),
+        );
+    }
+}
+
 /// Refuse bare self-claim methods on `verify`.
 fn reject_self_claim(method: &str) -> Result<(), StoreError> {
     let lower = method.to_lowercase();
@@ -1766,6 +3033,7 @@ mod effectiveness_tests {
             related: vec![],
             supersedes: None,
             superseded_by: None,
+            approvals: vec![],
             verification: None,
             effectiveness: None,
             body: format!("Body {id}"),

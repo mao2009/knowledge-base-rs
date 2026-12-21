@@ -37,6 +37,19 @@ $KB verify BIOS-TOOL-001 --method "toolchain-doc-review" --evidence BIOS-GEAR-00
 # Negative: unverified promotion without method/evidence must fail.
 if $KB verify BIOS-OPEN-001 --method "" 2>/dev/null; then echo "FAIL: empty-method verify accepted"; exit 1; fi
 
+# Owner ruling: an explicit deferral with a transfer target. It is a
+# declaration (granted_by is unauthenticated), never a pass.
+$KB approve BIOS-OWNER-001 --id AP-DEMO-001 --decision deferred \
+  --scope BIOS-OPEN-001 --target-kind record --target-value BIOS-OPEN-001 \
+  --precondition BIOS-OPEN-001 --granted-by owner --transfer '#41' \
+  --residual-risk "synthetic slot conflict unresolved"
+# Effective view excludes the deferral...
+$KB approvals
+# ...while the inactive view exposes it with a distinct reason.
+$KB approvals --include-inactive | grep -q "deferred" || { echo "FAIL: deferral not reported"; exit 1; }
+# Resolution vocabulary: a deferral, not a technical resolution.
+$KB resolution BIOS-OPEN-001
+
 # Search: verified-first, live-only default.
 $KB search "SYNTHETIC" --project bios-demo --format json > "$SCRATCH/search.json"
 $KB search "bank" --project bios-demo

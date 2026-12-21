@@ -741,6 +741,102 @@ fn check_answers(
                 }
             }
         }
+        // KB-F02 deterministic core: a conclusion (claim) must cite
+        // evidence that exists and is live. Whether the evidence actually
+        // supports the claim semantically stays Issue #2 and is not judged.
+        let mut claim_ids: BTreeSet<&str> = BTreeSet::new();
+        let mut claim_evidence: BTreeSet<&str> = BTreeSet::new();
+        for claim in &a.claims {
+            if claim.id.trim().is_empty() || !claim_ids.insert(claim.id.as_str()) {
+                out.push(Diagnostic::error(
+                    "KB013",
+                    "",
+                    &a.qa_id,
+                    format!(
+                        "answer to '{}' has an empty or duplicate claim id '{}'",
+                        a.qa_id, claim.id
+                    ),
+                    "Give every claim a unique non-empty id.",
+                ));
+            }
+            if claim.evidence.is_empty() {
+                out.push(Diagnostic::error(
+                    "KB013",
+                    "",
+                    &a.qa_id,
+                    format!(
+                        "claim '{}' of answer to '{}' cites no evidence",
+                        claim.id, a.qa_id
+                    ),
+                    "A conclusion must name the evidence it rests on.",
+                ));
+            }
+            for cited in &claim.evidence {
+                claim_evidence.insert(cited.as_str());
+                match index.get(cited.as_str()) {
+                    None => out.push(Diagnostic::error(
+                        "KB013",
+                        "",
+                        &a.qa_id,
+                        format!(
+                            "claim '{}' of answer to '{}' cites unknown evidence '{cited}'",
+                            claim.id, a.qa_id
+                        ),
+                        "Cite only real knowledge ids; unknown ids are unfounded claims.",
+                    )),
+                    Some(entry)
+                        if claim.confidence == crate::answers::ClaimConfidence::Confirmed
+                            && entry.status() == Some(EntryStatus::Uncertain) =>
+                    {
+                        out.push(Diagnostic::error(
+                            "KB013",
+                            "",
+                            &a.qa_id,
+                            format!(
+                                "claim '{}' of answer to '{}' claims certainty on uncertain evidence '{cited}'",
+                                claim.id, a.qa_id
+                            ),
+                            "Hedge the claim or confirm the evidence first.",
+                        ));
+                    }
+                    Some(entry)
+                        if claim.confidence == crate::answers::ClaimConfidence::Confirmed
+                            && entry.status().is_some_and(|s| s.is_retired()) =>
+                    {
+                        out.push(Diagnostic::error(
+                            "KB013",
+                            "",
+                            &a.qa_id,
+                            format!(
+                                "claim '{}' of answer to '{}' claims certainty on retired evidence '{cited}'",
+                                claim.id, a.qa_id
+                            ),
+                            "Retired entries cannot ground a certain claim.",
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        // Claim-level coverage: when claims are present, every required
+        // evidence id must support at least one conclusion. This is the
+        // deterministic link check, not a judgement that the link is apt.
+        if !a.claims.is_empty() {
+            for req in &case.required_evidence {
+                if !claim_evidence.contains(req.as_str()) {
+                    out.push(Diagnostic::error(
+                        "KB009",
+                        "",
+                        &a.qa_id,
+                        format!(
+                            "answer to '{}' has no claim citing required evidence '{req}'",
+                            a.qa_id
+                        ),
+                        "Link each required evidence id to at least one claim.",
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -823,5 +919,68 @@ require_tests = true
         assert!(codes.contains(&"KB004"));
         assert!(codes.contains(&"KB011"));
         assert!(!rep.passed);
+    }
+
+    #[test]
+    fn claims_link_conclusions_to_existing_live_evidence() {
+        let dir = std::env::temp_dir().join(format!(
+            "kb-claims-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        for sub in ["knowledge", "qa", "answers"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        std::fs::write(
+            dir.join("knowledge/fact.md"),
+            "---\nid: FACT-001\nkind: rule\ntitle: F\nstatus: confirmed\nsummary: f\n---\nB\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("knowledge/rule.md"),
+            "---\nid: RULE-001\nkind: rule\ntitle: R\nstatus: confirmed\nsummary: r\n---\nB\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("knowledge/uncertain.md"),
+            "---\nid: UNCERTAIN-001\nkind: rule\ntitle: U\nstatus: uncertain\nsummary: u\nopen_questions: [q]\n---\nB\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("qa/QA-001.yaml"),
+            "id: QA-001\nquestion: q\nrequired_evidence: [FACT-001, RULE-001]\nallow_speculation: false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("answers/QA-001.yaml"),
+            "qa_id: QA-001\nevidence_cited: [FACT-001, RULE-001, UNCERTAIN-001]\nclaims:\n  - id: C1\n    evidence: [FACT-001, UNKNOWN-999]\n    confidence: confirmed\n  - id: C2\n    evidence: [UNCERTAIN-001]\n    confidence: confirmed\n  - id: C3\n    evidence: [FACT-001]\n    confidence: uncertain\n",
+        )
+        .unwrap();
+        let kb = KnowledgeBase::load(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let rep = validate(&kb, &contract());
+        let messages: Vec<&str> = rep.diagnostics.iter().map(|d| d.message.as_str()).collect();
+        assert!(
+            messages.iter().any(|m| m.contains("UNKNOWN-999")),
+            "{messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("certainty on uncertain evidence 'UNCERTAIN-001'")),
+            "{messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("no claim citing required evidence 'RULE-001'")),
+            "{messages:?}"
+        );
+        assert!(
+            rep.diagnostics.iter().filter(|d| d.rule == "KB013").count() >= 2,
+            "{:?}",
+            rep.diagnostics
+        );
     }
 }

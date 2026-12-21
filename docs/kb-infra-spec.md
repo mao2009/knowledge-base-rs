@@ -16,14 +16,16 @@
 - 配置: `<root>/.kb/knowledge/<ID>.md`（ID は `^[A-Z0-9][A-Z0-9_-]{1,63}$`）
 - Markdown + YAML front-matter（既存 entry 形式と同系）
 - front-matter 必須: `id, kind, title, status, project, created_at, updated_at, schema_version, generation`
-- 任意: `tags[], sources[], issues[], prs[], commits[], method, evidence[](ナレッジID), related[](ID), supersedes, superseded_by, verification{}`
+- `schema_version`: 1 が基本。承認（`approvals`）を含む記録は 2 で書く。読取は 1 と 2 を受け付け、未知版は fail-closed。混在バージョンでの運用は非対応（ADR-0005）。
+- 任意: `tags[], sources[], issues[], prs[], commits[], method, evidence[](ナレッジID), related[](ID), supersedes, superseded_by, approvals[], verification{}`
+  - `approvals[]`: 宣言的な Owner 裁定（`id, decision, scope[], target{kind,value}, preconditions[], granted_by, granted_at, expires_at, transfer, residual_risks[], resolved_by, superseded_by`）。読取時 `state` は導出のみで永続化しない（ADR-0005）。
 - 本文: Markdown。本文は実行命令として扱わない（MCP/CLI は本文を引用表示のみ）。
 
 ## 種別・検証状態（§5）
 
 - kind: `fact | observation | decision | contract | hypothesis | failure | procedure | limitation | open_question`
 - status: `unverified | verified | disputed | superseded | invalidated`
-- 種別と状態は独立。`schema_version: 1`、未知版は fail-closed。
+- 種別と状態は独立。`schema_version` は 1（基本）または 2（承認あり）、未知版は fail-closed。
 
 ## 状態遷移（検証のみ・MVP）
 

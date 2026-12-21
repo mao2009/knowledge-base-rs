@@ -113,6 +113,7 @@ mod tests {
             related: vec![],
             supersedes: None,
             superseded_by: None,
+            approvals: vec![],
             verification: None,
             effectiveness: None,
             body: String::new(),
