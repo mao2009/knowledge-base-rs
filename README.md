@@ -153,6 +153,9 @@ KB=/tmp/my-kb; ./target/debug/kb --root $KB init
 
 - 同時更新は `generation`＋`--if-generation` で競合検出（後勝ち禁止）、原子書込、ロック。
 - `verified` 昇格は `method`＋実在 `evidence` が必須（自己申告のみ不可）。
+- Owner 裁定は宣言的に記録する: `kb --root $KB approve HOST --id AP-001 --decision approved --scope TARGET --target-kind record --target-value TARGET --precondition TARGET --granted-by owner`。
+  `kb --root $KB approvals [--include-inactive] [--at ...]` は有効な裁定のみを既定表示し、延期は除外して理由を返す。
+  延期は PASS ではなく、Issue close は技術解決ではない（`kb --root $KB resolution TARGET`）。裁定は検証・import・検索・MCP から自動生成されない。
 - MCPサーバー: `kb-mcp --root $KB [--read-only]`（stdio JSON-RPC、9ツール、書込分離）。
 - 合成パイロット: `examples/bios-demo/demo.sh`（合成データのみ、`rom/` 禁止）。
 - 注: 汎用 `kb` CLI のエラー JSON（kind 付き envelope）は別 follow-up。

@@ -30,3 +30,29 @@ KB001/KB009/KB013 として現れることがあるが、その由来は
 
 注: 意味的判定が必要な規則は確定的コアのみ実装する。
 詳細は ADR-0004 と `docs/limitations.md` を参照。
+
+## 承認・解決の規則（kb-store, KB-R40〜KB-R51）
+
+Owner 裁定（`approvals`）と解決区分の規則。診断は
+`kb validate --format json` の `approval_issues`（`class` / `severity` /
+`host` / `approval`）と `expired_approvals` に機械可読で出力される。
+`error` は検証失敗、`warning` は「有効ではない」ことを示し `--strict` でのみ失敗する。
+承認は宣言であり、`granted_by` は認証されないラベルである（誰が承認したかの証明ではない）。
+
+| ID | 主な class | 内容 |
+|----|-----------|------|
+| KB-R40 | `target_mismatch` / `unpinned_target` / `missing_target` | 承認対象は実在し、承認時の同一性（content hash ピン）と一致しなければならない。異なる SHA/版への流用は無効。 |
+| KB-R41 | `empty_scope` / `unknown_scope` / `target_out_of_scope` | 承認は `scope` に列挙された記録のみを対象とする。空 scope・不明記録・scope 外 target は不正。 |
+| KB-R42 | `missing_precondition` / `dead_precondition` / `precondition_mismatch` | 前提（`EvidencePin`）は実在・生存・ハッシュ一致が必要。欠落は error、失効・変更は warning（無効）。 |
+| KB-R43 | `invalid_timestamp` / `expired` | 失効は注入可能な時計（`--at`, UTC RFC 3339 固定形）で評価し、構造エラーとは別に報告する。 |
+| KB-R44 | `deferred_without_transfer` / `deferred_not_pass` | `deferred` は移管先必須。延期は PASS・verified として扱わず、有効表示から除外し理由を明示する。 |
+| KB-R45 | `issue_close_not_resolution` | 解決は明示（`resolved_by` または新しい承認）のみ。Issue close は技術解決ではなく、延期は PASS ではない。 |
+| KB-R46 | `self_approval` / `self_reference` | 自己承認の禁止: 自分の host を scope/target/前提にできない。自己参照も不正。 |
+| KB-R47 | `chain_cycle` | transfer / resolved_by / superseded_by の連鎖は DAG でなければならない（既存 superseded_by 検査と同じ循環検出）。 |
+| KB-R48 | （import 時の除去） | 承認は validate / import / search / MCP / verify から自動生成されない。信頼しない import は承認を保持しない（`--trust-verified` は自前バックアップ専用）。 |
+| KB-R49 | （保存されない） | `state`（active/expired/revoked/superseded/ineffective）は読取時導出のみで永続化しない。schema_version は 1 のまま（ADR-0005）。 |
+| KB-R50 | （`kb chain`） | 結論→根拠→対象の鎖を JSON で提示する。存在・生存・ピン一致のみを判定し、意味的支援は判定しない（Issue #2）。 |
+| KB-R51 | （claims 検証） | `answers/*.yaml` の `claims[]` は結論ごとに実在・生存する根拠を引用する。確定主張は uncertain/retired を根拠にできない。`claims` がある場合、QA の必須根拠は少なくとも1つの claim にリンクされる。意味的支援は判定しない（Issue #2）。 |
+
+相互参照: MCP の verified 表示の fail-open は Issue #7（KB-R26）で扱う。
+本節の規則はそれを変更しない。

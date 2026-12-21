@@ -21,13 +21,16 @@ pub use error::StoreError;
 pub use index::{Index, IndexEntry};
 pub use lock::LockGuard;
 pub use model::{
-    can_transition, content_hash, is_content_frozen, validate_id, Effectiveness, EvidencePin, Kind,
-    Record, Status, Verification, CURRENT_SCHEMA_VERSION,
+    can_transition, content_hash, is_content_frozen, is_timestamp, validate_id, Approval,
+    ApprovalDecision, ApprovalErrorClass, ApprovalState, ApprovalStatus, ApprovalTarget,
+    ApprovalTargetKind, Effectiveness, EvidencePin, Kind, Record, Resolution, ResolutionStatus,
+    Status, Verification, CURRENT_SCHEMA_VERSION,
 };
 pub use search::{SearchHit, SearchQuery};
 pub use store::{
-    ImportReport, ListFilter, NewRecord, Store, UpdateRequest, ValidationReport, VerifyRequest,
-    MAX_BODY_BYTES, MAX_FILE_BYTES,
+    ApprovalIssue, ApprovalQuery, ApprovalSeverity, ApprovalView, ApproveRequest, EvidenceChain,
+    EvidenceLink, ImportReport, ListFilter, NewRecord, Store, UpdateRequest, ValidationReport,
+    VerifyRequest, MAX_BODY_BYTES, MAX_FILE_BYTES,
 };
 
 use std::time::{SystemTime, UNIX_EPOCH};

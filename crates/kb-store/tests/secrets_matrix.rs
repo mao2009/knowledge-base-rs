@@ -79,6 +79,7 @@ fn clean_record(id: &str) -> Record {
         related: vec![],
         supersedes: None,
         superseded_by: None,
+        approvals: vec![],
         verification: None,
         body: format!("Body of {id} about secure boot order."),
         effectiveness: None,

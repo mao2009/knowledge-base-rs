@@ -16,7 +16,8 @@
 - 配置: `<root>/.kb/knowledge/<ID>.md`（ID は `^[A-Z0-9][A-Z0-9_-]{1,63}$`）
 - Markdown + YAML front-matter（既存 entry 形式と同系）
 - front-matter 必須: `id, kind, title, status, project, created_at, updated_at, schema_version, generation`
-- 任意: `tags[], sources[], issues[], prs[], commits[], method, evidence[](ナレッジID), related[](ID), supersedes, superseded_by, verification{}`
+- 任意: `tags[], sources[], issues[], prs[], commits[], method, evidence[](ナレッジID), related[](ID), supersedes, superseded_by, approvals[], verification{}`
+  - `approvals[]`: 宣言的な Owner 裁定（`id, decision, scope[], target{kind,value}, preconditions[], granted_by, granted_at, expires_at, transfer, residual_risks[], resolved_by, superseded_by`）。読取時 `state` は導出のみで永続化しない（ADR-0005）。
 - 本文: Markdown。本文は実行命令として扱わない（MCP/CLI は本文を引用表示のみ）。
 
 ## 種別・検証状態（§5）
