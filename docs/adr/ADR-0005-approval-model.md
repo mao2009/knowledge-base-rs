@@ -39,15 +39,19 @@ Add an optional, declarative `approvals` list to the record front matter.
 
 ## Schema compatibility
 
-`CURRENT_SCHEMA_VERSION` stays `1`. The field is additive with
-`#[serde(default)]`, so every existing file keeps parsing. Trade-off: an
-*old* binary ignores the unknown YAML key on read and silently drops
-`approvals` on a read-modify-write. Bumping the schema would instead reject
-all existing schema-1 files (fail closed) but break compatibility, which the
-Issue forbids. Decision: keep schema 1, document that approval-bearing
-stores must be operated with matching binaries, and include approvals in
-`content_hash` so a dropped ruling is detectable through a stale evidence
-pin.
+Two schema versions are accepted on read: `1` (base) and `2` (approvals).
+Records are written as `2` **only when they carry approvals**; approval-free
+records stay `1`, so every existing file and every existing tool keeps
+working. `#[serde(default)]` makes the field additive for schema-1 files.
+
+This is the fail-closed middle ground: an *old* binary refuses schema 2 with
+`UnknownSchema` exactly on the records it could otherwise corrupt by
+silently dropping `approvals` on a read-modify-write, while it still reads
+all schema-1 data. Mixed-version operation (old and new binaries against the
+same store) is therefore unsupported and documented in README/AGENTS.md;
+operators must run matching binaries. Approvals are also part of
+`content_hash`, and the hash uses the canonical schema version so an
+approval-free record's identity is unchanged.
 
 ## Consequences
 

@@ -236,6 +236,35 @@ fn expired_approval_is_ineffective_and_reported_separately() {
             .any(|issue| issue.class == ApprovalErrorClass::Expired),
         "{report:?}"
     );
+
+    // F-02: expiry is computed independently of the first blocking state.
+    // Mutating the target makes the state report `target_mismatch`; the
+    // expired set must still contain the ruling and both classes appear.
+    store
+        .update(
+            "KB-TARGET",
+            UpdateRequest {
+                body: Some("Rewritten after approval.".to_string()),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+    let report = store.validate_at(Some("2026-06-01T00:00:00Z")).unwrap();
+    assert_eq!(report.expired_approvals, vec!["KB-HOST/AP-001".to_string()]);
+    let classes: Vec<_> = report
+        .approval_issues
+        .iter()
+        .map(|issue| issue.class)
+        .collect();
+    assert!(
+        classes.contains(&ApprovalErrorClass::Expired),
+        "{classes:?}"
+    );
+    assert!(
+        classes.contains(&ApprovalErrorClass::TargetMismatch),
+        "{classes:?}"
+    );
 }
 
 #[test]
@@ -464,12 +493,50 @@ fn legacy_knowledge_files_stay_compatible() {
 }
 
 #[test]
-fn approval_bearing_record_keeps_schema_version_one_and_never_persists_state() {
-    // Documented schema decision (ADR-0005): the field is additive with a
-    // serde default, so `CURRENT_SCHEMA_VERSION` stays 1. An old binary
-    // would parse the file but drop `approvals` on rewrite; operators must
-    // run matching binaries. `state` is read-time only.
-    let (root, store) = init_store("schema");
+fn approval_bearing_record_roundtrips_as_schema_two() {
+    // ADR-0005: approvals are written as schema 2 so an older binary fails
+    // closed (UnknownSchema) exactly where it could drop the ruling, while
+    // every schema-1 file stays readable. `state` is read-time only.
+    let (root, store) = init_store("schema-two");
+    store.add(new_record("KB-TARGET"), false).unwrap();
+    store.add(new_record("KB-HOST"), false).unwrap();
+    let host = store
+        .approve(approve_request(
+            "KB-HOST",
+            "AP-001",
+            &["KB-TARGET"],
+            "KB-TARGET",
+        ))
+        .unwrap();
+    assert_eq!(host.schema_version, 2, "{host:?}");
+    assert!(host.approvals[0].state.is_some());
+
+    let on_disk = fs::read_to_string(root.join(".kb/knowledge/KB-HOST.md")).unwrap();
+    assert!(on_disk.contains("schema_version: 2"), "{on_disk}");
+    assert!(on_disk.contains("approvals:"), "{on_disk}");
+    assert!(!on_disk.contains("state:"), "{on_disk}");
+
+    // A full read path (not just the grant return value) sees schema 2.
+    let reread = store.get("KB-HOST").unwrap();
+    assert_eq!(reread.schema_version, 2);
+    assert_eq!(reread.approvals.len(), 1);
+}
+
+#[test]
+fn approval_free_record_stays_schema_one() {
+    let (root, store) = init_store("schema-one");
+    store.add(new_record("KB-PLAIN"), false).unwrap();
+    let on_disk = fs::read_to_string(root.join(".kb/knowledge/KB-PLAIN.md")).unwrap();
+    assert!(on_disk.contains("schema_version: 1"), "{on_disk}");
+    assert!(!on_disk.contains("approvals:"), "{on_disk}");
+    assert_eq!(store.get("KB-PLAIN").unwrap().schema_version, 1);
+}
+
+#[test]
+fn schema_two_file_is_accepted_by_the_reader() {
+    // Parse the canonical schema-2 file directly: the reader must accept it
+    // independently of how it was written.
+    let (root, store) = init_store("schema-two-reader");
     store.add(new_record("KB-TARGET"), false).unwrap();
     store.add(new_record("KB-HOST"), false).unwrap();
     store
@@ -480,13 +547,86 @@ fn approval_bearing_record_keeps_schema_version_one_and_never_persists_state() {
             "KB-TARGET",
         ))
         .unwrap();
+    let content = fs::read_to_string(root.join(".kb/knowledge/KB-HOST.md")).unwrap();
+    let parsed = kb_store::Record::parse_canonical(Path::new("KB-HOST.md"), &content).unwrap();
+    assert_eq!(parsed.schema_version, 2);
+    assert_eq!(parsed.approvals.len(), 1);
+    // Unsupported versions still fail closed.
+    let bad = content.replace("schema_version: 2", "schema_version: 3");
+    assert!(kb_store::Record::parse_canonical(Path::new("KB-HOST.md"), &bad).is_err());
+}
 
-    let record = store.get("KB-HOST").unwrap();
-    assert_eq!(record.schema_version, 1);
-    assert!(record.approvals[0].state.is_some());
-    let on_disk = fs::read_to_string(root.join(".kb/knowledge/KB-HOST.md")).unwrap();
-    assert!(on_disk.contains("approvals:"), "{on_disk}");
-    assert!(!on_disk.contains("state:"), "{on_disk}");
+#[test]
+fn approve_assesses_against_the_current_clock() {
+    // F-03: a past granted_at/expires_at window must already read expired,
+    // not "active until the granted_at clock".
+    let (_root, store) = init_store("past-window");
+    store.add(new_record("KB-TARGET"), false).unwrap();
+    store.add(new_record("KB-HOST"), false).unwrap();
+    let mut request = approve_request("KB-HOST", "AP-001", &["KB-TARGET"], "KB-TARGET");
+    request.granted_at = Some("2020-01-01T00:00:00Z".to_string());
+    request.expires_at = Some("2020-06-01T00:00:00Z".to_string());
+    let host = store.approve(request).unwrap();
+    let state = host.approvals[0].state.as_ref().unwrap();
+    assert_eq!(state.status, ApprovalStatus::Expired, "{state:?}");
+    assert_eq!(
+        approval_state(&store, "KB-HOST", "AP-001").status,
+        ApprovalStatus::Expired
+    );
+}
+
+#[test]
+fn rejected_approval_is_never_active() {
+    // F-07: rejected is a recorded ruling but never a pass.
+    let (_root, store) = init_store("rejected");
+    store.add(new_record("KB-TARGET"), false).unwrap();
+    store.add(new_record("KB-HOST"), false).unwrap();
+    let mut request = approve_request("KB-HOST", "AP-001", &["KB-TARGET"], "KB-TARGET");
+    request.decision = ApprovalDecision::Rejected;
+    store.approve(request).unwrap();
+
+    assert!(!store.has_active_approval("KB-TARGET").unwrap());
+    let state = approval_state(&store, "KB-HOST", "AP-001");
+    assert_eq!(state.status, ApprovalStatus::Ineffective, "{state:?}");
+    assert_eq!(state.class, Some(ApprovalErrorClass::RejectedNotPass));
+    assert!(store
+        .approvals(&ApprovalQuery::default())
+        .unwrap()
+        .is_empty());
+    let views = store
+        .approvals(&ApprovalQuery {
+            include_inactive: true,
+            ..ApprovalQuery::default()
+        })
+        .unwrap();
+    assert_eq!(views.len(), 1, "{views:?}");
+}
+
+#[test]
+fn duplicate_approval_id_across_hosts_is_rejected() {
+    // F-07: approval ids are store-wide unique, not per host.
+    let (_root, store) = init_store("duplicate-id");
+    store.add(new_record("KB-TARGET"), false).unwrap();
+    store.add(new_record("KB-HOST-A"), false).unwrap();
+    store.add(new_record("KB-HOST-B"), false).unwrap();
+    store
+        .approve(approve_request(
+            "KB-HOST-A",
+            "AP-001",
+            &["KB-TARGET"],
+            "KB-TARGET",
+        ))
+        .unwrap();
+    let err = store
+        .approve(approve_request(
+            "KB-HOST-B",
+            "AP-001",
+            &["KB-TARGET"],
+            "KB-TARGET",
+        ))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("already exists"), "{err}");
 }
 
 #[test]

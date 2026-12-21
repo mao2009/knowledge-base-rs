@@ -10,8 +10,26 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::StoreError;
 
-/// Canonical schema version. Unknown versions fail closed.
+/// Base schema version, always written for approval-free records.
+///
+/// Schema 2 adds the optional `approvals` block (ADR-0005). Both are read;
+/// unsupported versions fail closed.
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+/// Schema written when a record carries Owner rulings (KB-R49).
+///
+/// An old binary refuses schema 2 (`UnknownSchema`) instead of silently
+/// dropping approvals on a rewrite, while every existing schema-1 file
+/// stays readable.
+pub const APPROVAL_SCHEMA_VERSION: u32 = 2;
+
+/// Highest schema version this binary can read.
+pub const MAX_SCHEMA_VERSION: u32 = APPROVAL_SCHEMA_VERSION;
+
+/// True when `version` is readable (1 = base, 2 = approvals).
+pub fn is_supported_schema(version: u32) -> bool {
+    (CURRENT_SCHEMA_VERSION..=MAX_SCHEMA_VERSION).contains(&version)
+}
 
 /// Minimum record-ID length in bytes (IDs are pure ASCII).
 pub const MIN_ID_LEN: usize = 2;
@@ -644,7 +662,9 @@ pub fn content_hash(record: &Record) -> String {
     }
     mix(b"\0superseded_by");
     mix(record.body.as_bytes());
-    mix(&record.schema_version.to_le_bytes());
+    // Hash the canonical schema version, not the stored field: a schema-2
+    // file without approvals canonicalizes to 1, so identity stays stable.
+    mix(&record.canonical_schema_version().to_le_bytes());
     // Approvals are content too: appended last and only when present, so
     // hashes of approval-free records (and every existing pin) stay stable.
     if !record.approvals.is_empty() {
@@ -780,6 +800,16 @@ pub struct Record {
 }
 
 impl Record {
+    /// Schema version this record is written with: 2 only when it carries
+    /// approvals, 1 otherwise (ADR-0005).
+    pub fn canonical_schema_version(&self) -> u32 {
+        if self.approvals.is_empty() {
+            CURRENT_SCHEMA_VERSION
+        } else {
+            APPROVAL_SCHEMA_VERSION
+        }
+    }
+
     /// Split a record into its front-matter half.
     pub fn front_matter(&self) -> FrontMatter {
         FrontMatter {
@@ -790,7 +820,7 @@ impl Record {
             project: self.project.clone(),
             created_at: self.created_at.clone(),
             updated_at: self.updated_at.clone(),
-            schema_version: self.schema_version,
+            schema_version: self.canonical_schema_version(),
             generation: self.generation,
             tags: self.tags.clone(),
             sources: self.sources.clone(),
@@ -822,7 +852,7 @@ impl Record {
             path: path.display().to_string(),
             reason,
         };
-        if fm.schema_version != CURRENT_SCHEMA_VERSION {
+        if !is_supported_schema(fm.schema_version) {
             return Err(StoreError::UnknownSchema(fm.schema_version));
         }
         validate_id(&fm.id).map_err(|_| corrupt(format!("invalid record id '{}'", fm.id)))?;
@@ -1030,10 +1060,10 @@ mod tests {
 
     #[test]
     fn unknown_schema_fails_closed() {
-        let src = "---\nid: KB-001\nkind: fact\ntitle: T\nstatus: unverified\nproject: p\ncreated_at: c\nupdated_at: u\nschema_version: 2\ngeneration: 0\n---\nbody\n";
+        let src = "---\nid: KB-001\nkind: fact\ntitle: T\nstatus: unverified\nproject: p\ncreated_at: c\nupdated_at: u\nschema_version: 3\ngeneration: 0\n---\nbody\n";
         let path = std::path::Path::new("/tmp/KB-001.md");
         match Record::parse_canonical(path, src) {
-            Err(super::super::StoreError::UnknownSchema(2)) => {}
+            Err(super::super::StoreError::UnknownSchema(3)) => {}
             other => panic!("expected UnknownSchema, got {other:?}"),
         }
     }

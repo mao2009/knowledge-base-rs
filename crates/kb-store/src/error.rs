@@ -76,8 +76,8 @@ pub enum StoreError {
     /// Reference to an approval id that does not exist.
     #[error("approval '{0}' not found")]
     UnknownApproval(String),
-    /// Unknown `schema_version`: fail closed (expected 1).
-    #[error("unknown schema_version {0}: fail-closed (expected 1)")]
+    /// Unknown `schema_version`: fail closed (supported: 1 and 2).
+    #[error("unknown schema_version {0}: fail-closed (supported: 1 base, 2 approvals)")]
     UnknownSchema(u32),
     /// Canonical file that cannot be parsed or fails integrity checks.
     #[error("corrupt record file '{path}': {reason}")]

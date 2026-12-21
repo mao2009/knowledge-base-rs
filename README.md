@@ -156,6 +156,7 @@ KB=/tmp/my-kb; ./target/debug/kb --root $KB init
 - Owner 裁定は宣言的に記録する: `kb --root $KB approve HOST --id AP-001 --decision approved --scope TARGET --target-kind record --target-value TARGET --precondition TARGET --granted-by owner`。
   `kb --root $KB approvals [--include-inactive] [--at ...]` は有効な裁定のみを既定表示し、延期は除外して理由を返す。
   延期は PASS ではなく、Issue close は技術解決ではない（`kb --root $KB resolution TARGET`）。裁定は検証・import・検索・MCP から自動生成されない。
+- 承認を含む記録は `schema_version: 2` で書かれ、承認のない記録は 1 のまま。旧バイナリは 2 を `UnknownSchema` として拒否する（承認を黙って捨てないため）。**混在バージョンでの運用は非対応**: ストアを扱う全ツールを同一リリースに揃えること。
 - MCPサーバー: `kb-mcp --root $KB [--read-only]`（stdio JSON-RPC、9ツール、書込分離）。
 - 合成パイロット: `examples/bios-demo/demo.sh`（合成データのみ、`rom/` 禁止）。
 - 注: 汎用 `kb` CLI のエラー JSON（kind 付き envelope）は別 follow-up。

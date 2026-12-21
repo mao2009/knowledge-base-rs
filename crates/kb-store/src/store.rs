@@ -20,10 +20,10 @@ use crate::error::StoreError;
 use crate::index::{Index, INDEX_VERSION};
 use crate::lock::LockGuard;
 use crate::model::{
-    can_transition, content_hash, filename_for, is_content_frozen, is_timestamp, validate_id,
-    Approval, ApprovalDecision, ApprovalErrorClass, ApprovalState, ApprovalStatus, ApprovalTarget,
-    ApprovalTargetKind, Effectiveness, EvidencePin, Kind, Record, Resolution, ResolutionStatus,
-    Status, Verification, CURRENT_SCHEMA_VERSION, ID_SHAPE_HINT,
+    can_transition, content_hash, filename_for, is_content_frozen, is_supported_schema,
+    is_timestamp, validate_id, Approval, ApprovalDecision, ApprovalErrorClass, ApprovalState,
+    ApprovalStatus, ApprovalTarget, ApprovalTargetKind, Effectiveness, EvidencePin, Kind, Record,
+    Resolution, ResolutionStatus, Status, Verification, CURRENT_SCHEMA_VERSION, ID_SHAPE_HINT,
 };
 use crate::search::{self, SearchHit, SearchQuery};
 use crate::secrets::record_contains_secret;
@@ -800,14 +800,20 @@ impl Store {
         }
         let all = self.read_all_map()?;
         let granted_at = req.granted_at.clone().unwrap_or_else(now_rfc3339);
-        let approval = build_approval(&req, &host, &all, granted_at.clone())?;
+        let approval = build_approval(&req, &host, &all, granted_at)?;
         host.approvals.push(approval);
+        // Approval-bearing records are written as schema 2 so old binaries
+        // fail closed instead of dropping the ruling on rewrite (KB-R49).
+        host.schema_version = host.canonical_schema_version();
         host.generation += 1;
-        host.updated_at = now_rfc3339();
+        let now = now_rfc3339();
+        host.updated_at = now.clone();
         self.check_record_writable(&host, req.allow_secrets)?;
         self.write_record_unlocked(&host)?;
         // Expose the read-time state on the returned copy (never persisted).
-        attach_approval_states(&mut host, &all, &granted_at);
+        // Assess against the *current* clock: a past granted_at/expires_at
+        // window must already read as expired (KB-R43).
+        attach_approval_states(&mut host, &all, &now);
         Ok(host)
     }
 
@@ -1325,7 +1331,7 @@ impl Store {
                 record.status = Status::Unverified;
             }
             // Normalize bookkeeping the importer must not forge.
-            if record.schema_version != CURRENT_SCHEMA_VERSION {
+            if !is_supported_schema(record.schema_version) {
                 fail(
                     &mut ok,
                     &mut first_error,
@@ -1502,7 +1508,7 @@ impl Store {
         trust_peers: Option<&BTreeMap<String, Status>>,
     ) -> Result<(), StoreError> {
         validate_id(&record.id)?;
-        if record.schema_version != CURRENT_SCHEMA_VERSION {
+        if !is_supported_schema(record.schema_version) {
             return Err(StoreError::UnknownSchema(record.schema_version));
         }
         if record.title.trim().is_empty() {
@@ -2789,15 +2795,26 @@ fn validate_approvals(ids: &BTreeMap<String, Record>, at: &str, report: &mut Val
                         );
                     }
                 }
-                let state = assess_approval(approval, &host.id, host.status, ids, at);
-                if state.status == ApprovalStatus::Expired {
+                // Expiry is a fact about the clock, independent of which
+                // blocking condition the state machine reports first: a
+                // changed target must not hide an expired ruling (KB-R43).
+                let expired_at = approval
+                    .expires_at
+                    .as_deref()
+                    .filter(|expires| is_timestamp(expires) && *expires <= at);
+                if expired_at.is_some() {
                     report
                         .expired_approvals
                         .push(format!("{}/{}", host.id, approval.id));
                 }
+                let state = assess_approval(approval, &host.id, host.status, ids, at);
+                let mut expiry_reported = false;
                 if let Some(class) = state.class {
-                    // Expiry is always reported separately; other lifecycle
-                    // findings are not duplicated after a structural error.
+                    if class == Class::Expired {
+                        expiry_reported = true;
+                    }
+                    // Expiry is always reported; other lifecycle findings
+                    // are not duplicated after a structural error.
                     if class == Class::Expired
                         || !had_error.contains(&(host.id.clone(), approval.id.clone()))
                     {
@@ -2807,6 +2824,17 @@ fn validate_approvals(ids: &BTreeMap<String, Record>, at: &str, report: &mut Val
                             &host.id,
                             &approval.id,
                             state.reason.clone().unwrap_or_default(),
+                        );
+                    }
+                }
+                if let Some(expires_at) = expired_at {
+                    if !expiry_reported {
+                        push_approval_issue(
+                            report,
+                            Class::Expired,
+                            &host.id,
+                            &approval.id,
+                            format!("expired at '{expires_at}'"),
                         );
                     }
                 }

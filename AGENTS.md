@@ -68,4 +68,5 @@ CI・検証コマンド・終了コードによって実際に違反を検出す
 4. Issue close は技術解決ではない（`kb resolution <ID>` が `issue_closed_only` を返す）。解決は `resolved_by` か新しい裁定で明示する。
 5. 承認の有効性は対象の content hash ピンに依存する。対象が変われば古い裁定は無効（異なる SHA への流用禁止）。
 6. 失効は `--at` で注入した時計で評価する。構造エラーと混同せず、warning は `--strict` でのみ失敗する。
-7. 詳細は `docs/rules.md` の KB-R40〜KB-R50 と `docs/adr/ADR-0005-approval-model.md` を参照。
+7. 承認を含む記録は `schema_version: 2`、承認のない記録は 1 で書かれる。新リーダーは 1 と 2 の両方を読むが、旧バイナリは 2 を拒否する。**混在バージョンでの運用は非対応**であり、ストアを扱う全ツールを同一リリースに揃えること。
+8. 詳細は `docs/rules.md` の KB-R40〜KB-R51 と `docs/adr/ADR-0005-approval-model.md` を参照。

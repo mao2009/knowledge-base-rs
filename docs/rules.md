@@ -50,7 +50,7 @@ Owner 裁定（`approvals`）と解決区分の規則。診断は
 | KB-R46 | `self_approval` / `self_reference` | 自己承認の禁止: 自分の host を scope/target/前提にできない。自己参照も不正。 |
 | KB-R47 | `chain_cycle` | transfer / resolved_by / superseded_by の連鎖は DAG でなければならない（既存 superseded_by 検査と同じ循環検出）。 |
 | KB-R48 | （import 時の除去） | 承認は validate / import / search / MCP / verify から自動生成されない。信頼しない import は承認を保持しない（`--trust-verified` は自前バックアップ専用）。 |
-| KB-R49 | （保存されない） | `state`（active/expired/revoked/superseded/ineffective）は読取時導出のみで永続化しない。schema_version は 1 のまま（ADR-0005）。 |
+| KB-R49 | （保存されない） | `state`（active/expired/revoked/superseded/ineffective）は読取時導出のみで永続化しない。承認を含む記録は schema_version 2、含まない記録は 1 で書く。新リーダーは両方を読み、旧バイナリは 2 を拒否する（混在運用は非対応、ADR-0005）。 |
 | KB-R50 | （`kb chain`） | 結論→根拠→対象の鎖を JSON で提示する。存在・生存・ピン一致のみを判定し、意味的支援は判定しない（Issue #2）。 |
 | KB-R51 | （claims 検証） | `answers/*.yaml` の `claims[]` は結論ごとに実在・生存する根拠を引用する。確定主張は uncertain/retired を根拠にできない。`claims` がある場合、QA の必須根拠は少なくとも1つの claim にリンクされる。意味的支援は判定しない（Issue #2）。 |
 
