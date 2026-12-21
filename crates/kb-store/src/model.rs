@@ -335,6 +335,7 @@ pub enum ApprovalErrorClass {
     DeadPrecondition,
     PreconditionMismatch,
     InvalidTimestamp,
+    NotYetValid,
     Expired,
     DeferredWithoutTransfer,
     DeferredNotPass,
@@ -364,6 +365,7 @@ impl ApprovalErrorClass {
             Self::DeadPrecondition => "dead_precondition",
             Self::PreconditionMismatch => "precondition_mismatch",
             Self::InvalidTimestamp => "invalid_timestamp",
+            Self::NotYetValid => "not_yet_valid",
             Self::Expired => "expired",
             Self::DeferredWithoutTransfer => "deferred_without_transfer",
             Self::DeferredNotPass => "deferred_not_pass",
@@ -387,6 +389,7 @@ impl ApprovalErrorClass {
                 | Self::UnpinnedTarget
                 | Self::DeadPrecondition
                 | Self::PreconditionMismatch
+                | Self::NotYetValid
                 | Self::Expired
                 | Self::DeferredNotPass
                 | Self::RejectedNotPass

@@ -143,7 +143,8 @@ pub struct ApprovalQuery {
     pub include_inactive: bool,
     /// Only approvals hosted by this record.
     pub host: Option<String>,
-    /// Only approvals whose scope covers this record.
+    /// Only approvals that actually cover this record: listed in `scope`
+    /// AND the target identity resolves to it (KB-R01).
     pub scope: Option<String>,
     /// Only this ruling outcome.
     pub decision: Option<ApprovalDecision>,
@@ -836,7 +837,12 @@ impl Store {
                 let mut approval = approval.clone();
                 approval.state = Some(assess_approval(&approval, &host.id, host.status, &all, &at));
                 if let Some(scope) = &query.scope {
-                    if !approval.scope.iter().any(|entry| entry == scope) {
+                    // Scope membership alone is not coverage: the target
+                    // identity must resolve to that record too (KB-R01).
+                    let covered = all
+                        .get(scope)
+                        .is_some_and(|record| approval_covers(&approval, record));
+                    if !covered {
                         continue;
                     }
                 }
@@ -2375,6 +2381,18 @@ fn assess_approval(
             }
         }
     }
+    // An evaluation clock before the grant time is never effective
+    // (KB-R02): granted_at is a lower bound, expires_at an upper one.
+    if is_timestamp(&approval.granted_at) && at < approval.granted_at.as_str() {
+        return ApprovalState::ineffective(
+            St::Ineffective,
+            Class::NotYetValid,
+            format!(
+                "clock '{at}' is before granted_at '{}'",
+                approval.granted_at
+            ),
+        );
+    }
     if let Some(expires_at) = &approval.expires_at {
         if expires_at.as_str() <= at {
             let mut reason = format!("expired at '{expires_at}'");
@@ -2417,15 +2435,32 @@ fn attach_approval_states(record: &mut Record, all: &BTreeMap<String, Record>, a
     }
 }
 
-/// Every approval scoped to `record_id`, with its host record.
+/// Every approval that actually covers `record`, with its host record.
+///
+/// Coverage = listed in `scope` AND the target identity resolves to the
+/// record; scope membership alone never covers a different target (KB-R01).
 fn scoped_approvals<'a>(
-    record_id: &str,
+    record: &Record,
     all: &'a BTreeMap<String, Record>,
 ) -> Vec<(&'a Record, &'a Approval)> {
     all.values()
         .flat_map(|host| host.approvals.iter().map(move |approval| (host, approval)))
-        .filter(|(_, approval)| approval.scope.iter().any(|entry| entry == record_id))
+        .filter(|(_, approval)| approval_covers(approval, record))
         .collect()
+}
+
+/// True when `approval` applies to `record`: in scope and target-bound.
+fn approval_covers(approval: &Approval, record: &Record) -> bool {
+    if !approval.scope.iter().any(|entry| entry == &record.id) {
+        return false;
+    }
+    match approval.target.kind {
+        ApprovalTargetKind::Record => approval.target.value == record.id,
+        ApprovalTargetKind::Commit => record
+            .commits
+            .iter()
+            .any(|commit| commit == &approval.target.value),
+    }
 }
 
 /// Resolution classification (KB-F03 / KB-R45). A deferral, a transfer, an
@@ -2434,7 +2469,7 @@ fn scoped_approvals<'a>(
 fn classify_resolution(record: &Record, all: &BTreeMap<String, Record>, at: &str) -> Resolution {
     let mut deferral: Option<(String, String)> = None;
     let mut issue_close: Option<String> = None;
-    for (host, approval) in scoped_approvals(&record.id, all) {
+    for (host, approval) in scoped_approvals(record, all) {
         let state = assess_approval(approval, &host.id, host.status, all, at);
         if approval.decision == ApprovalDecision::Deferred
             && approval

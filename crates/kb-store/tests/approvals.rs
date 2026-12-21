@@ -674,3 +674,140 @@ fn no_command_synthesizes_approvals() {
     assert!(on_disk.contains("approvals:"), "{on_disk}");
     assert!(!on_disk.contains("state:"), "{on_disk}");
 }
+
+// ---------- KB-R01 / KB-R02: target identity and clock boundaries ----------
+
+#[test]
+fn multi_scope_approval_never_covers_a_different_target() {
+    // Scope membership alone must not make a commit-targeted ruling apply to
+    // a record that references a different SHA (cross-target reuse).
+    let (_root, store) = init_store("multi-scope");
+    let mut a = new_record("KB-A");
+    a.commits = vec!["SHA-A".to_string()];
+    let mut b = new_record("KB-B");
+    b.commits = vec!["SHA-B".to_string()];
+    store.add(a, false).unwrap();
+    store.add(b, false).unwrap();
+    store.add(new_record("KB-HOST"), false).unwrap();
+    store.add(new_record("KB-OUT"), false).unwrap();
+
+    let mut request = approve_request("KB-HOST", "AP-001", &["KB-A", "KB-B"], "KB-A");
+    request.target = ApprovalTarget {
+        kind: ApprovalTargetKind::Commit,
+        value: "SHA-A".to_string(),
+    };
+    request.preconditions = vec![];
+    request.expires_at = Some("2099-01-01T00:00:00Z".to_string());
+    store.approve(request).unwrap();
+
+    // The ruling is valid where SHA-A is referenced...
+    assert_eq!(
+        approval_state(&store, "KB-HOST", "AP-001").status,
+        ApprovalStatus::Active
+    );
+    assert!(store.has_active_approval("KB-A").unwrap());
+    assert_eq!(
+        store
+            .approvals(&ApprovalQuery {
+                scope: Some("KB-A".to_string()),
+                ..ApprovalQuery::default()
+            })
+            .unwrap()
+            .len(),
+        1
+    );
+    // ...but never for the other scoped record referencing SHA-B.
+    assert!(
+        !store.has_active_approval("KB-B").unwrap(),
+        "scope membership alone made SHA-A's ruling valid for KB-B/SHA-B"
+    );
+    assert!(store
+        .approvals(&ApprovalQuery {
+            scope: Some("KB-B".to_string()),
+            ..ApprovalQuery::default()
+        })
+        .unwrap()
+        .is_empty());
+    // Out-of-scope records are never covered.
+    assert!(!store.has_active_approval("KB-OUT").unwrap());
+
+    // Expiry still removes the ruling from the effective view.
+    let views = store
+        .approvals(&ApprovalQuery {
+            at: Some("2100-01-01T00:00:00Z".to_string()),
+            scope: Some("KB-A".to_string()),
+            ..ApprovalQuery::default()
+        })
+        .unwrap();
+    assert!(views.is_empty(), "{views:?}");
+}
+
+#[test]
+fn multiple_scopes_on_the_same_sha_stay_covered() {
+    // Legitimate multi-scope: several records carry the same approved SHA.
+    let (_root, store) = init_store("multi-scope-same-sha");
+    for id in ["KB-A", "KB-B"] {
+        let mut record = new_record(id);
+        record.commits = vec!["SHA-A".to_string()];
+        store.add(record, false).unwrap();
+    }
+    store.add(new_record("KB-HOST"), false).unwrap();
+    let mut request = approve_request("KB-HOST", "AP-001", &["KB-A", "KB-B"], "KB-A");
+    request.target = ApprovalTarget {
+        kind: ApprovalTargetKind::Commit,
+        value: "SHA-A".to_string(),
+    };
+    request.preconditions = vec![];
+    store.approve(request).unwrap();
+    assert!(store.has_active_approval("KB-A").unwrap());
+    assert!(store.has_active_approval("KB-B").unwrap());
+}
+
+#[test]
+fn record_target_multi_scope_only_covers_the_target() {
+    let (_root, store) = init_store("multi-scope-record");
+    store.add(new_record("KB-A"), false).unwrap();
+    store.add(new_record("KB-B"), false).unwrap();
+    store.add(new_record("KB-HOST"), false).unwrap();
+    store
+        .approve(approve_request(
+            "KB-HOST",
+            "AP-001",
+            &["KB-A", "KB-B"],
+            "KB-A",
+        ))
+        .unwrap();
+    assert!(store.has_active_approval("KB-A").unwrap());
+    assert!(!store.has_active_approval("KB-B").unwrap());
+}
+
+#[test]
+fn approval_clock_boundary_table() {
+    // KB-R02: before granted_at is never effective; the boundaries for
+    // granted_at and expires_at are pinned here.
+    let (_root, store) = init_store("clock-boundaries");
+    store.add(new_record("KB-TARGET"), false).unwrap();
+    store.add(new_record("KB-HOST"), false).unwrap();
+    let mut request = approve_request("KB-HOST", "AP-001", &["KB-TARGET"], "KB-TARGET");
+    request.granted_at = Some("2026-01-01T00:00:00Z".to_string());
+    request.expires_at = Some("2026-06-01T00:00:00Z".to_string());
+    store.approve(request).unwrap();
+
+    for (at, expected_pass) in [
+        ("2025-12-31T23:59:59Z", false),
+        ("2026-01-01T00:00:00Z", true),
+        ("2026-03-01T00:00:00Z", true),
+        ("2026-06-01T00:00:00Z", false),
+        ("2026-06-02T00:00:00Z", false),
+    ] {
+        let views = store
+            .approvals(&ApprovalQuery {
+                at: Some(at.to_string()),
+                include_inactive: true,
+                ..ApprovalQuery::default()
+            })
+            .unwrap();
+        let pass = views[0].approval.state.as_ref().expect("state").is_pass();
+        assert_eq!(pass, expected_pass, "at {at}: {views:?}");
+    }
+}
